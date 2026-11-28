@@ -1150,6 +1150,10 @@ class Envs:
     # Keep the separate static decode-Q quantizer instead of producing unit-scale
     # FP8 Q in the fused RoPE/KV writer on supported gfx1250 decode batches.
     SGLANG_DISABLE_AITER_ROPE_FP8_Q = EnvBool(False)
+    # Keep ordinary decode logits on vocabulary shards until sampling. Only
+    # unmodified greedy batches use the candidate reduction; other consumers
+    # materialize full logits after TP ranks agree on the collective payload.
+    SGLANG_ENABLE_SHARDED_GREEDY_DECODE = EnvBool(False)
     # Select the gate/up tile layout for AITER MoE: True -> interleave
     # (matches FlyDSL `gate_mode="interleave"` kernels), False -> separated
     # (matches `gate_mode="separated"`, the layout used by gptoss_fp4 tuned
