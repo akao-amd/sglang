@@ -38,7 +38,9 @@ class _Linear(torch.nn.Module):
     def __init__(self, n, k, bias):
         super().__init__()
         self.quant_method = Gfx1250DenseFp8LinearMethod()
-        self.quant_method.create_weights(self, k, [n], k, n, torch.bfloat16)
+        # create_weights allocates on the default device; the server loads weights under a CUDA device scope.
+        with torch.device("cuda"):
+            self.quant_method.create_weights(self, k, [n], k, n, torch.bfloat16)
         self.bias = (
             torch.nn.Parameter(torch.randn(n, device="cuda", dtype=torch.bfloat16))
             if bias
@@ -104,6 +106,8 @@ class TestGptOssDenseFp8Gfx1250(CustomTestCase):
                 torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
             )
             layer.quant_method.process_weights_after_loading(layer)
+            for t in (layer.weight, layer.weight_scale, layer.bias):
+                self.assertTrue(t is None or t.is_cuda)
             w64 = layer.weight.double() * layer.weight_scale.double()[:, None]
             b64 = 0.0 if layer.bias is None else layer.bias.double()
             x = torch.randn(168, k, device="cuda", dtype=torch.bfloat16)
