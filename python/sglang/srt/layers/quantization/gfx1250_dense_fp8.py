@@ -1,5 +1,5 @@
-"""gfx1250: FP8 weights for BF16-checkpoint dense linears (GPT-OSS qkv_proj / o_proj), opt-in via
-SGLANG_32K_DENSE_FP8.
+"""gfx1250: FP8 weights for BF16-checkpoint dense linears (GPT-OSS qkv_proj, and o_proj with
+SGLANG_32K_DENSE_FP8_O_PROJ), opt-in via SGLANG_32K_DENSE_FP8.
 
 The BF16 weight loads as usual, then becomes e4m3fn per output channel; activations are e4m3fn per token,
 either handed over by the fused norm (an ``(x_fp8, x_scale)`` tuple from the ``"fp8_per_token"`` read) or
@@ -27,6 +27,10 @@ def dense_fp8_enabled() -> bool:
         and is_hip()
         and is_gfx1250_supported()
     )
+
+
+def dense_fp8_o_proj_enabled() -> bool:
+    return dense_fp8_enabled() and envs.SGLANG_32K_DENSE_FP8_O_PROJ.get()
 
 
 def quantize_weight_per_channel(

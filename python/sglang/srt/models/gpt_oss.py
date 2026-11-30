@@ -59,6 +59,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import dequant_mxfp4
 from sglang.srt.layers.quantization.gfx1250_dense_fp8 import (
     dense_fp8_enabled,
+    dense_fp8_o_proj_enabled,
     use_dense_fp8,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -456,7 +457,9 @@ class GptOssAttention(nn.Module):
             prefix=add_prefix("o_proj", prefix),
         )
         if dense_fp8_enabled():
-            use_dense_fp8(self.qkv_proj, self.o_proj)
+            use_dense_fp8(self.qkv_proj)
+        if dense_fp8_o_proj_enabled():
+            use_dense_fp8(self.o_proj)
 
         self.rotary_emb = get_rope(
             self.head_dim,
