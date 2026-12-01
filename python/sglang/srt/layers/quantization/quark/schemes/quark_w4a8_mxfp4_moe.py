@@ -54,6 +54,7 @@ if _use_aiter and not _use_gfx1250_w4a8:
 OCP_MX_BLOCK_SIZE = 32
 
 _warned_mori_full_recv = False
+_logged_ep_gluon = False
 
 
 class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
@@ -283,9 +284,23 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             )
 
         # FlyDSL's grouped MoE has no expert-parallel form here: EP keeps the
-        # triton path.
+        # triton path, or with SGLANG_GFX1250_W4A8_EP_GLUON runs the gluon
+        # kernels over FlyDSL-layout weights of the local experts (no FlyDSL
+        # forward under EP).
         self.flydsl_weights = None
-        if FLYDSL_ENABLED and self.ep_expert_map is None:
+        ep_gluon = envs.SGLANG_GFX1250_W4A8_EP_GLUON.get()
+        global _logged_ep_gluon
+        if ep_gluon and not _logged_ep_gluon:
+            _logged_ep_gluon = True
+            logger.info(
+                "SGLANG_GFX1250_W4A8_EP_GLUON=1: "
+                + (
+                    "EP experts on gluon over FlyDSL-layout weights"
+                    if FLYDSL_ENABLED and self.ep_expert_map is not None
+                    else "no effect (needs SGLANG_GFX1250_W4A8_FLYDSL=1 and --ep-size > 1)"
+                )
+            )
+        if FLYDSL_ENABLED and (self.ep_expert_map is None or ep_gluon):
             from sglang.srt.runtime_context import get_context, get_exec
 
             # Weight-prep tests run before server config is published.
@@ -299,7 +314,12 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                     "SGLANG_GFX1250_W4A8_FLYDSL=1 does not support "
                     "--cpu-offload-gb > 0: cached FlyDSL/Gluon weight views "
                     "retain GPU storage and defeat CPU offload. Set "
-                    "SGLANG_GFX1250_W4A8_FLYDSL=0 or disable CPU offload."
+                    + (
+                        "SGLANG_GFX1250_W4A8_EP_GLUON=0"
+                        if self.ep_expert_map is not None
+                        else "SGLANG_GFX1250_W4A8_FLYDSL=0"
+                    )
+                    + " or disable CPU offload."
                 )
             fw = prepare_w4a8_gfx1250_flydsl_weights(
                 layer.w13_weight.data,
@@ -530,6 +550,32 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 "QuarkW4A8MXFp4MoE is currently only supported with AITER."
             )
 
+    def _gfx1250_gemm_weights(self, layer: torch.nn.Module) -> dict:
+        """The moe_gemm_a8w4 weights (and their layout arguments) of the gfx1250 path."""
+        fw = self.flydsl_weights
+        if fw is not None:
+            # Gluon over zero-copy views of FlyDSL's weights.
+            return dict(
+                w13_weight=fw.gluon_w13,
+                w13_weight_scale=fw.gluon_w13_scale,
+                w13_weight_bias=fw.gluon_w13_bias,
+                w2_weight=fw.gluon_w2,
+                w2_weight_scale=fw.gluon_w2_scale,
+                w2_weight_bias=fw.gluon_w2_bias,
+                backend="gluon",
+                preshuffled=True,
+                swizzle_mx_scale="GFX1250_SCALE",
+                pad_hidden_to=fw.gluon_hidden,
+            )
+        return dict(
+            w13_weight=layer.w13_weight,
+            w13_weight_scale=layer.w13_weight_scale,
+            w13_weight_bias=layer.w13_weight_bias,
+            w2_weight=layer.w2_weight,
+            w2_weight_scale=layer.w2_weight_scale,
+            w2_weight_bias=layer.w2_weight_bias,
+        )
+
     def _apply_gfx1250_mori(self, layer: torch.nn.Module, dispatch_output) -> CombineInput:
         """gfx1250 experts on rows MORI EP dispatched to this rank.
 
@@ -599,18 +645,13 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             hidden_states=x,
             router_logits=None,
             topk=topk_ids.shape[-1],
-            w13_weight=layer.w13_weight,
-            w13_weight_scale=layer.w13_weight_scale,
-            w13_weight_bias=layer.w13_weight_bias,
             a13_scale=layer.w13_input_scale,
-            w2_weight=layer.w2_weight,
-            w2_weight_scale=layer.w2_weight_scale,
-            w2_weight_bias=layer.w2_weight_bias,
             a2_scale=layer.w2_input_scale,
             gemm1_alpha=alpha,
             gemm1_limit=limit,
             expert_map=self.ep_expert_map,
             num_local_experts=self.num_local_experts,
+            **self._gfx1250_gemm_weights(layer),
             dispatched=(
                 topk_ids,
                 topk_weights,
@@ -665,6 +706,7 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             fw = self.flydsl_weights
             if (
                 fw is not None
+                and self.ep_expert_map is None
                 and x.shape[0] >= FLYDSL_MIN_TOKENS
                 and not cfg.apply_router_weight_on_input
             ):
@@ -678,29 +720,6 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 )
                 return StandardCombineInput(hidden_states=output)
 
-            if fw is not None:
-                # Gluon over zero-copy views of FlyDSL's weights.
-                weights = dict(
-                    w13_weight=fw.gluon_w13,
-                    w13_weight_scale=fw.gluon_w13_scale,
-                    w13_weight_bias=fw.gluon_w13_bias,
-                    w2_weight=fw.gluon_w2,
-                    w2_weight_scale=fw.gluon_w2_scale,
-                    w2_weight_bias=fw.gluon_w2_bias,
-                    backend="gluon",
-                    preshuffled=True,
-                    swizzle_mx_scale="GFX1250_SCALE",
-                    pad_hidden_to=fw.gluon_hidden,
-                )
-            else:
-                weights = dict(
-                    w13_weight=layer.w13_weight,
-                    w13_weight_scale=layer.w13_weight_scale,
-                    w13_weight_bias=layer.w13_weight_bias,
-                    w2_weight=layer.w2_weight,
-                    w2_weight_scale=layer.w2_weight_scale,
-                    w2_weight_bias=layer.w2_weight_bias,
-                )
             output = aiter_w4a8_gfx1250_forward(
                 hidden_states=x,
                 router_logits=router_logits,
@@ -713,7 +732,7 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 apply_router_weight_on_input=cfg.apply_router_weight_on_input,
                 expert_map=self.ep_expert_map,
                 num_local_experts=self.num_local_experts,
-                **weights,
+                **self._gfx1250_gemm_weights(layer),
             )
             return StandardCombineInput(hidden_states=output)
 

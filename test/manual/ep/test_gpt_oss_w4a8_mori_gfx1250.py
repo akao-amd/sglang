@@ -59,7 +59,7 @@ def _log(rank, *a):
     print(f"[rank {rank}]", *a, flush=True)
 
 
-def _make_layer(rank, gen_seed=0):
+def _make_layer(rank, gen_seed=0, ep_gluon=False):
     from sglang.srt.layers.moe.fused_moe_triton import aiter_mxfp4_w4a8_moe as moe
     from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
     from sglang.srt.environ import envs
@@ -123,8 +123,10 @@ def _make_layer(rank, gen_seed=0):
     saved = flags.a2a_backend, flags.deepep_mode
     flags.a2a_backend, flags.deepep_mode = MoeA2ABackend.MORI, DeepEPMode.NORMAL
     envs.SGLANG_MORI_EP_V2.set(False)
+    envs.SGLANG_GFX1250_W4A8_EP_GLUON.set(ep_gluon)
     try:
-        scheme.process_weights_after_loading(layer)
+        with mock.patch.object(moe, "FLYDSL_ENABLED", True):
+            scheme.process_weights_after_loading(layer)
         # The load-time refusals of unvalidated MORI configurations.
         for name, value in (
             ("SGLANG_MORI_COMBINE_DTYPE", "fp8"),
@@ -148,7 +150,9 @@ def _make_layer(rank, gen_seed=0):
     finally:
         flags.a2a_backend, flags.deepep_mode = saved
     assert calls == [{}], f"set_quant_config calls: {calls}"
-    assert scheme.ep_expert_map is not None and scheme.flydsl_weights is None
+    assert scheme.ep_expert_map is not None
+    # FlyDSL-layout weights (gluon kernels) under EP only with the EP gluon switch.
+    assert (scheme.flydsl_weights is not None) == ep_gluon
     scheme.create_moe_runner(
         layer, MoeRunnerConfig(activation="swiglu", gemm1_alpha=_ALPHA, gemm1_clamp_limit=_LIMIT)
     )
@@ -232,7 +236,13 @@ def main():
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-    scheme, layer, _ = _make_layer(rank)
+    # TEST_EP_GLUON=1: the experts in FlyDSL's layout on the gluon kernels
+    # (SGLANG_GFX1250_W4A8_EP_GLUON) for both paths, and the a2a-none result also
+    # checked against the triton layout's.
+    ep_gluon = os.environ.get("TEST_EP_GLUON", "0") == "1"
+    scheme, layer, _ = _make_layer(rank, ep_gluon=ep_gluon)
+    triton_layer = _make_layer(rank)[:2] if ep_gluon else None
+    _log(rank, f"experts on {'gluon (FlyDSL layout)' if ep_gluon else 'triton layout'}")
     op = _init_mori(rank, world)
     gen = torch.Generator(device="cuda").manual_seed(1)
 
@@ -259,14 +269,15 @@ def main():
         assert torch.equal(both[0], both[1]), "ranks generated different inputs"
         return x, logits
 
-    def reference(x, logits):
+    def reference(x, logits, sl_layer=None):
+        sch, lay = sl_layer or (scheme, layer)
         w, ids = _route(logits)
         d = StandardDispatchOutput(
             hidden_states=x,
             hidden_states_scale=None,
             topk_output=StandardTopKOutput(w, ids, logits),
         )
-        part = scheme.apply_weights(layer, d).hidden_states
+        part = sch.apply_weights(lay, d).hidden_states
         dist.all_reduce(part)
         return part
 
@@ -314,6 +325,9 @@ def main():
         x, logits = inputs(n_total, one_rank, expert_rank)
         ref = reference(x, logits)
         lo = sum(shards[:rank])
+        if triton_layer is not None:
+            # Not part of bitwise_all: two kernel families.
+            compare(f"{tag} [a2a-none gluon vs triton layout]", ref, reference(x, logits, triton_layer))
         sl = slice(lo, lo + shards[rank])
         w, ids = _route(logits[sl])
         cap = _round_recv(n_total) if use_cap else 0

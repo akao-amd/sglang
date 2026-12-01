@@ -1246,6 +1246,10 @@ class Envs:
     # at TP1, flat 320-768), and 16 put decode on FlyDSL (-19% throughput).
     SGLANG_GFX1250_W4A8_FLYDSL = EnvBool(False)
     SGLANG_GFX1250_W4A8_FLYDSL_MIN_TOKENS = EnvInt(384)
+    # With SGLANG_GFX1250_W4A8_FLYDSL under expert parallelism (a2a none or MORI): the
+    # local experts in FlyDSL's layout too, every batch on the gluon kernels over its
+    # views (FlyDSL's own forward has no EP form). Off: EP keeps the triton layout.
+    SGLANG_GFX1250_W4A8_EP_GLUON = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE, torch-gather path: one Triton kernel gathers the
     # expert-sorted rows, zero-pads them to the gluon K and downcasts them to static fp8,
     # in place of pad + index math + gather + downcast (six kernels per layer at decode).
