@@ -69,6 +69,7 @@ def _gather_pad_static_fp8_kernel(
     gather_idx_ptr,
     scale_ptr,
     topk,
+    rows,
     cols,
     width,
     stride_x,
@@ -80,6 +81,9 @@ def _gather_pad_static_fp8_kernel(
     r = tl.program_id(0).to(tl.int64)
     # gather_idx may be uint16 (aiter routing picks the narrowest index type)
     src = (tl.load(gather_idx_ptr + r).to(tl.int32) // topk).to(tl.int64)
+    # Under EP, ep_sort_routing leaves sentinel-bin entries unwritten; the GEMMs never
+    # read those rows, but the load must stay in bounds.
+    src = tl.minimum(tl.maximum(src, 0), rows - 1)
     offs = tl.arange(0, BLOCK_N)
     x = tl.load(x_ptr + src * stride_x + offs, mask=offs < cols, other=0.0)
     scale = tl.load(scale_ptr)
@@ -111,6 +115,7 @@ def _gather_pad_static_fp8(
             gather_idx,
             scale,
             topk,
+            x.shape[0],
             x.shape[-1],
             width,
             x.stride(0),
@@ -378,7 +383,6 @@ def aiter_w4a8_gfx1250_forward(
     fused_gather_quant = (
         _FUSED_GATHER_QUANT
         and not _KERNEL_GATHER
-        and expert_map is None
         and not apply_router_weight_on_input
         and hidden_states.stride(-1) == 1
     )
