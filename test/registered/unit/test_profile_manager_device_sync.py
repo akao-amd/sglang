@@ -1,5 +1,6 @@
 """CPU ordering tests for starting the stage-based GPU profiler."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -48,3 +49,7 @@ def test_device_drains_before_gpu_trace(monkeypatch, available, activities, expe
     assert manager.profiler is None
     assert calls == expected
     assert [call.args[0] for call in annotations.call_args_list] == [True, False]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
