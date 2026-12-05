@@ -1274,6 +1274,8 @@ class Envs:
     # Skip the complete final zero-padding FC1 tile for the c168 TP2 Gluon
     # path. Requires original-intermediate metadata from prepared weights.
     SGLANG_GFX1250_W4A8_ZERO_PAD_FC1 = EnvBool(False)
+    # Skip declared zero weight columns in the primary gfx1250 FC2 TDM reads.
+    SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE routes from the raw router logits itself: bypass the
     # model's TopK (one top-k softmax kernel and its glue per layer that nothing reads).
     SGLANG_GFX1250_W4A8_BYPASS_TOPK = EnvBool(False)
