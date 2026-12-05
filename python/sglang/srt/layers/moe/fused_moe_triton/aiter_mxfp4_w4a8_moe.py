@@ -60,6 +60,7 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_QUANT_SCATTER = envs.SGLANG_GFX1250_W4A8_QUANT_SCATTER.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 
@@ -125,6 +126,93 @@ def _gather_pad_static_fp8(
             BLOCK_N=triton.next_power_of_2(width),
         )
     return out
+
+
+@triton.jit
+def _quant_scatter_pad_static_fp8_kernel(
+    out_ptr,
+    x_ptr,
+    scatter_idx_ptr,
+    scale_ptr,
+    cols,
+    width,
+    stride_x,
+    stride_out,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # Ordinary routing's scatter map is the inverse of gather_idx: entry
+    # token*TOPK+gate is the expert-sorted row for that token/gate.
+    token = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_N)
+    x = tl.load(x_ptr + token * stride_x + offs, mask=offs < cols, other=0.0)
+    scale = tl.load(scale_ptr)
+    q = (x * (1 / scale)).to(out_ptr.dtype.element_ty)
+    for gate in tl.static_range(TOPK):
+        row = tl.load(scatter_idx_ptr + token * TOPK + gate).to(tl.int32).to(tl.int64)
+        tl.store(out_ptr + row * stride_out + offs, q, mask=offs < width)
+
+
+def _quant_scatter_pad_static_fp8(x, scatter_idx, topk, scale, width):
+    """Quantize source rows once, then write ordinary routing's sorted copies.
+
+    The caller guarantees a complete permutation of token/gate rows. EP maps
+    may contain sentinels and must use the gather path instead.
+    """
+    assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.stride(-1) == 1
+    assert topk == 4 and scale.numel() == 1
+    assert scatter_idx.numel() == x.shape[0] * topk and scatter_idx.is_contiguous()
+    assert scatter_idx.dtype in (torch.uint16, torch.int32)
+    assert width >= x.shape[-1]
+    out = torch.empty(
+        (x.shape[0] * topk, width), dtype=torch.float8_e4m3fn, device=x.device
+    )
+    if x.shape[0]:
+        _quant_scatter_pad_static_fp8_kernel[(x.shape[0],)](
+            out,
+            x,
+            scatter_idx,
+            scale,
+            x.shape[-1],
+            width,
+            x.stride(0),
+            out.stride(0),
+            TOPK=topk,
+            BLOCK_N=triton.next_power_of_2(width),
+            num_warps=4,
+        )
+    return out
+
+
+def _can_quant_scatter(
+    hidden_states,
+    scatter_idx,
+    router_logits,
+    topk,
+    width,
+    intermediate_size,
+    preshuffled,
+    backend,
+    expert_map,
+    dispatched,
+):
+    return (
+        _QUANT_SCATTER
+        and expert_map is None
+        and dispatched is None
+        and preshuffled
+        and backend in (None, "gluon")
+        and intermediate_size == 1440
+        and topk == 4
+        and tuple(hidden_states.shape) == (168, 2880)
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.stride(-1) == 1
+        and tuple(router_logits.shape) == (168, 128)
+        and width == 2944
+        and scatter_idx.numel() == 672
+        and scatter_idx.is_contiguous()
+        and scatter_idx.dtype in (torch.uint16, torch.int32)
+    )
 
 
 def _import_aiter_w4a8():
@@ -435,9 +523,25 @@ def aiter_w4a8_gfx1250_forward(
     gammas = routing_data.gate_scal
 
     if fused_gather_quant:
-        x_fp8 = _gather_pad_static_fp8(
-            hidden_states, gather_idx, topk, a13_scale, width
-        )
+        if _can_quant_scatter(
+            hidden_states,
+            scatter_idx,
+            router_logits,
+            topk,
+            width,
+            intermediate_size,
+            preshuffled,
+            backend,
+            expert_map,
+            dispatched,
+        ):
+            x_fp8 = _quant_scatter_pad_static_fp8(
+                hidden_states, scatter_idx, topk, a13_scale, width
+            )
+        else:
+            x_fp8 = _gather_pad_static_fp8(
+                hidden_states, gather_idx, topk, a13_scale, width
+            )
         gemm1_gather = None
     elif (
         _KERNEL_GATHER
