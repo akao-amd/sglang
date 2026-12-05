@@ -1163,7 +1163,8 @@ class Envs:
     # (output_scale = v_descale: ~a convex combination of V, so within V's FP8 range up to a few % from FP8-rounded
     # P, which the kernels clamp at +-448), replacing the standalone per-token quant before o_proj. Off by default.
     SGLANG_GFX1250_ATTN_FP8_OUT = EnvBool(False)
-    # With SGLANG_GFX1250_ATTN_FP8_OUT: output_scale = v_descale * 2^-shift; one int or one per layer (comma list).
+    # With SGLANG_GFX1250_ATTN_FP8_OUT: output_scale = v_descale * 2^-shift; one int or one per layer (comma list);
+    # -1 keeps a layer on the bf16 output + per-token quant.
     SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT = EnvStr("")
     # Calibration only: directory for per-layer decode attention-output statistics (max |out|, sub-normal fractions).
     SGLANG_GFX1250_ATTN_OUT_STATS = EnvStr("")
