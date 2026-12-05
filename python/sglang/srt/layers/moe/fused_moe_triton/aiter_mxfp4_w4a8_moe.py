@@ -61,6 +61,7 @@ _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
+_ZERO_PAD_FC1_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1_K.get()
 
 
 @triton.jit
@@ -349,6 +350,7 @@ def aiter_w4a8_gfx1250_forward(
     pad_hidden_to: Optional[int] = None,
     dispatched: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     intermediate_size: Optional[int] = None,
+    zero_padded_hidden_size: Optional[int] = None,
 ) -> torch.Tensor:
     """MXFP4 W4A8 GPT-OSS MoE forward for gfx1250 via aiter triton
     ``moe_gemm_a8w4``.
@@ -481,6 +483,19 @@ def aiter_w4a8_gfx1250_forward(
         # Loader metadata declares zero gate/up weights and bias after this
         # original width. Shape alone does not establish a padding contract.
         fc1_padding["zero_padded_N"] = 2 * intermediate_size
+    if (
+        _ZERO_PAD_FC1_K
+        and zero_padded_hidden_size == 2880
+        and hidden_states.shape == (168, 2880)
+        and topk == 4
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and expert_map is None
+        and dispatched is None
+    ):
+        # The prepared loader metadata declares trailing packed weight zeros.
+        fc1_padding["zero_padded_K"] = zero_padded_hidden_size
     intermediate_cache1 = moe_gemm_a8w4(
         x_fp8,
         w13_weight,

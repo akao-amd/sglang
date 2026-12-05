@@ -567,6 +567,7 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 swizzle_mx_scale="GFX1250_SCALE",
                 pad_hidden_to=fw.gluon_hidden,
                 intermediate_size=fw.intermediate_size,
+                zero_padded_hidden_size=fw.hidden_size,
             )
         return dict(
             w13_weight=layer.w13_weight,
