@@ -127,13 +127,14 @@ logger = logging.getLogger(__name__)
 
 
 def _attn_fp8_out_shift(layer_id: int) -> int:
-    """SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT: one int for every layer, or a comma list with one int per layer."""
+    """SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT: one int for every layer, or a comma list with one int per layer;
+    -1 = that layer keeps the bf16 output + per-token quant."""
     raw = envs.SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT.get().strip()
     if not raw:
         return 0
     vals = [int(v) for v in raw.split(",")]
     shift = vals[0] if len(vals) == 1 else vals[layer_id]
-    assert 0 <= shift <= 16, f"SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT out of range: {shift}"
+    assert -1 <= shift <= 16, f"SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT out of range: {shift}"
     return shift
 
 
@@ -575,10 +576,14 @@ class GptOssAttention(nn.Module):
         # SGLANG_GFX1250_ATTN_FP8_OUT: the decode attention hands the FP8 o_proj its input directly.
         self._attn_fp8_out_rows = None
         if dense_fp8_o_proj_enabled() and envs.SGLANG_GFX1250_ATTN_FP8_OUT.get():
-            self.attn.fp8_out_for_o_proj = True
             # Power-of-two shift of the FP8 output scale (output_scale = v_descale * 2^-shift): lifts small
             # attention outputs out of e4m3 sub-normals; chosen per layer from a calibration of max |out|.
-            self.attn.fp8_out_shift = _attn_fp8_out_shift(layer_id)
+            # A shift of -1 keeps that layer on today's bf16 output + per-token quant (a layer that fails the
+            # served-shape RMS gate).
+            shift = _attn_fp8_out_shift(layer_id)
+            if shift >= 0:
+                self.attn.fp8_out_for_o_proj = True
+                self.attn.fp8_out_shift = shift
         self._out_stats = _AttnOutStats.register(layer_id)
 
     def _o_proj_input(self, attn_output: torch.Tensor):
