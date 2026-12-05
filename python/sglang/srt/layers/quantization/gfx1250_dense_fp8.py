@@ -80,7 +80,7 @@ class Gfx1250DenseFp8LinearMethod(UnquantizedLinearMethod):
             layer.weight_scale,
             bias,
             torch.bfloat16,
-            backend="gluon",
+            backend="gluon_dense",
         )
 
 
