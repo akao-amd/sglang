@@ -6097,6 +6097,14 @@ class AiterAttnBackend(AttentionBackend):
                 out_buf = (
                     torch.empty(o.shape, dtype=fp8_dtype, device=o.device) if fp8_out else o
                 )
+                if fp8_out:
+                    # v_descale * 2^-shift, built once on the first (eager warmup) call and reused, so a
+                    # captured graph keeps pointing at the same tensor.
+                    out_scale = getattr(layer, "_fp8_out_scale_t", None)
+                    if out_scale is None:
+                        shift = getattr(layer, "fp8_out_shift", 0)
+                        out_scale = (v_descale.float() * (2.0**-shift)).reshape(-1)
+                        layer._fp8_out_scale_t = out_scale
                 unified_attention(
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
@@ -6119,10 +6127,10 @@ class AiterAttnBackend(AttentionBackend):
                     k_descale=k_descale,
                     v_descale=v_descale,
                     sinks=sinks,
-                    **({"output_scale": v_descale} if fp8_out else {}),
+                    **({"output_scale": out_scale} if fp8_out else {}),
                 )
                 if fp8_out:
-                    layer._fp8_out_scale = v_descale
+                    layer._fp8_out_scale = out_scale
                     o = out_buf
             else:
                 self._reject_paged_decode_sliding_window(layer)

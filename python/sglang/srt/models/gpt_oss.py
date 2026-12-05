@@ -126,6 +126,79 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def _attn_fp8_out_shift(layer_id: int) -> int:
+    """SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT: one int for every layer, or a comma list with one int per layer."""
+    raw = envs.SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT.get().strip()
+    if not raw:
+        return 0
+    vals = [int(v) for v in raw.split(",")]
+    shift = vals[0] if len(vals) == 1 else vals[layer_id]
+    assert 0 <= shift <= 16, f"SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT out of range: {shift}"
+    return shift
+
+
+class _AttnOutStats:
+    """SGLANG_GFX1250_ATTN_OUT_STATS=<dir> (calibration only): per layer, over decode steps, max |attention out|
+    and the counts of |out| < 2^-6 (e4m3 sub-normal) and < 2^-9 (below the smallest e4m3 sub-normal), in the
+    o_proj input's units (FP8 outputs are scaled back). Updated in place on device buffers, so it also runs inside
+    captured decode graphs; a daemon thread writes <dir>/attn_out_stats_<pid>.json every 20 s."""
+
+    _layers: Dict[int, "_AttnOutStats"] = {}
+    _thread = None
+
+    @classmethod
+    def register(cls, layer_id: int):
+        out_dir = envs.SGLANG_GFX1250_ATTN_OUT_STATS.get()
+        if not out_dir:
+            return None
+        st = cls()
+        cls._layers[layer_id] = st
+        if cls._thread is None:
+            import threading
+
+            cls._thread = threading.Thread(target=cls._dump_loop, args=(out_dir,), daemon=True)
+            cls._thread.start()
+        return st
+
+    def __init__(self):
+        self.buf = None  # [amax, n_lt_2^-6, n_lt_2^-9, n_elems, calls] float64
+
+    def update(self, attn_output: torch.Tensor, attn) -> None:
+        if self.buf is None:
+            self.buf = torch.zeros(5, dtype=torch.float64, device=attn_output.device)
+        a = attn_output.float().abs()
+        if attn_output.dtype == torch.float8_e4m3fn:
+            a = a * attn._fp8_out_scale.float()
+        self.buf[0:1] = torch.maximum(self.buf[0:1], a.amax().double().reshape(1))
+        self.buf[1] += (a < 2.0**-6).sum().double()
+        self.buf[2] += (a < 2.0**-9).sum().double()
+        self.buf[3] += float(a.numel())
+        self.buf[4] += 1.0
+
+    @classmethod
+    def _dump_loop(cls, out_dir: str) -> None:
+        import json
+        import os
+        import time
+
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, f"attn_out_stats_{os.getpid()}.json")
+        while True:
+            time.sleep(20)
+            try:
+                rows = {}
+                for lid, st in sorted(cls._layers.items()):
+                    if st.buf is not None:
+                        amax, lt6, lt9, n, calls = st.buf.tolist()
+                        rows[lid] = dict(amax=amax, frac_lt_2m6=lt6 / max(n, 1), frac_lt_2m9=lt9 / max(n, 1),
+                                         elems=n, calls=calls)
+                with open(path + ".tmp", "w") as f:
+                    json.dump(rows, f, indent=1)
+                os.replace(path + ".tmp", path)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("attn out stats dump failed: %s", e)
+
+
 # Aligned with HF's implementation, using sliding window inclusive with the last token
 # SGLang assumes exclusive
 def get_attention_sliding_window_size(config):
@@ -485,6 +558,10 @@ class GptOssAttention(nn.Module):
         self._attn_fp8_out_rows = None
         if dense_fp8_o_proj_enabled() and envs.SGLANG_GFX1250_ATTN_FP8_OUT.get():
             self.attn.fp8_out_for_o_proj = True
+            # Power-of-two shift of the FP8 output scale (output_scale = v_descale * 2^-shift): lifts small
+            # attention outputs out of e4m3 sub-normals; chosen per layer from a calibration of max |out|.
+            self.attn.fp8_out_shift = _attn_fp8_out_shift(layer_id)
+        self._out_stats = _AttnOutStats.register(layer_id)
 
     def _o_proj_input(self, attn_output: torch.Tensor):
         """FP8 attention output (SGLANG_GFX1250_ATTN_FP8_OUT) -> the (x_fp8, x_scale[M]) tuple the FP8 o_proj
@@ -495,7 +572,7 @@ class GptOssAttention(nn.Module):
         m = attn_output.shape[0]
         rows = self._attn_fp8_out_rows
         if rows is None or rows.numel() < m:
-            scale = self.attn._fp8_out_scale.reshape(1).float()
+            scale = self.attn._fp8_out_scale.reshape(1).float()  # v_descale * 2^-shift
             rows = scale.expand(max(m, 4096)).contiguous()
             self._attn_fp8_out_rows = rows
         return attn_output, rows[:m]
@@ -538,6 +615,8 @@ class GptOssAttention(nn.Module):
             sinks=self.sinks,
             save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
         )
+        if self._out_stats is not None and forward_batch.forward_mode.is_decode():
+            self._out_stats.update(attn_output, self.attn)
         output, _ = self.o_proj(self._o_proj_input(attn_output))
         return output
 
