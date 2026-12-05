@@ -22,6 +22,60 @@ SAMPLE_PAGES = 64
 BASE_AITER = "40c2bdd475e5b0b726394e65e3e1bc460606396e"
 BASE_SGLANG = "a1deb9eead71624009248f5640fd07f49233d3ca"
 _PROBE = None
+PACKET_VALUES = (64, 128, 256, 512, 4096)
+
+
+def constant_bit_summary(codes):
+    """Count actual constant-bit packets; do not infer grouping from marginals."""
+    assert codes.dtype == np.uint8 and codes.ndim == 1
+    assert len(codes) > 0 and len(codes) % 4096 == 0
+    geometries = []
+    for count in PACKET_VALUES:
+        blocks = codes.reshape(-1, count)
+        and_codes = np.bitwise_and.reduce(blocks, axis=1)
+        or_codes = np.bitwise_or.reduce(blocks, axis=1)
+        bits = []
+        for bit in range(8):
+            zero = int(np.count_nonzero((or_codes & (1 << bit)) == 0))
+            one = int(np.count_nonzero((and_codes & (1 << bit)) != 0))
+            bits.append(
+                dict(
+                    bit=bit,
+                    zero_packets=zero,
+                    one_packets=one,
+                    mixed_packets=len(blocks) - zero - one,
+                )
+            )
+        geometries.append(dict(block_values=count, blocks=len(blocks), bits=bits))
+    return dict(head_stream_values=len(codes), geometries=geometries)
+
+
+def constant_bit_joint_summary(heads):
+    """Exact same-coordinate four-head eligibility masks for each bit/size."""
+    assert heads.dtype == np.uint8 and heads.ndim == 2 and heads.shape[0] == 4
+    assert heads.shape[1] > 0 and heads.shape[1] % 4096 == 0
+    geometries = []
+    for count in PACKET_VALUES:
+        blocks = heads.reshape(4, -1, count)
+        and_codes = np.bitwise_and.reduce(blocks, axis=2)
+        or_codes = np.bitwise_or.reduce(blocks, axis=2)
+        common = and_codes | np.bitwise_not(or_codes)
+        bits = []
+        for bit in range(8):
+            eligible = (common >> bit) & 1
+            masks = (eligible * np.array([1, 2, 4, 8], dtype=np.uint8)[:, None]).sum(
+                axis=0
+            )
+            bits.append(
+                dict(
+                    bit=bit,
+                    head_mask_counts=np.bincount(
+                        masks.astype(np.int64), minlength=16
+                    ).tolist(),
+                )
+            )
+        geometries.append(dict(block_values=count, blocks=blocks.shape[1], bits=bits))
+    return dict(head_stream_values=heads.shape[1], geometries=geometries)
 
 
 def code_summary(codes):
@@ -71,6 +125,7 @@ def code_summary(codes):
         zero_codes=int(histogram[0] + histogram[128]),
         nan_codes=int(histogram[127] + histogram[255]),
         geometries=geometries,
+        constant_bit_packets=constant_bit_summary(codes),
     )
 
 
@@ -176,11 +231,13 @@ class KVCodeProbe:
                 plan["physical_pages"], device=key.device, dtype=torch.int64
             )
             tensors = {}
+            joint = {}
             for name, cache in (("k", key), ("v", value)):
                 byte_pages = torch.index_select(cache.view(torch.uint8), 0, indices)
                 byte_pages = byte_pages.detach().cpu().numpy()
                 heads = byte_pages.transpose(2, 0, 1, 3).reshape(4, -1)
                 tensors[name] = [code_summary(head) for head in heads]
+                joint[name] = constant_bit_joint_summary(heads)
             record = dict(
                 brief="v1",
                 amendment=1,
@@ -211,6 +268,7 @@ class KVCodeProbe:
                 batch_lengths=lengths,
                 selection=plan,
                 tensors=tensors,
+                tensor_constant_bit_joint=joint,
                 epoch_s=time.time(),
                 qualification="Actual live-page byte histograms and serial format sizes only; not hardware traffic, decoder work, gross energy, accuracy or ITL.",
             )
