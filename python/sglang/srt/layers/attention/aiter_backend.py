@@ -6086,8 +6086,9 @@ class AiterAttnBackend(AttentionBackend):
 
                 # gfx1250 gpt-oss (SGLANG_GFX1250_ATTN_FP8_OUT, set on the layer by the model when its
                 # o_proj is FP8): write the FP8 o_proj input directly, scaled by v_descale. Decode output
-                # is a convex combination of V rows, so |out| / v_descale <= max |V fp8 code| <= 448; the
-                # kernels clamp as well. The model reads layer._fp8_out_scale as the per-row scale.
+                # is ~a convex combination of V rows, so |out| / v_descale stays near max |V fp8 code|
+                # (FP8-rounded P can push it a few % over; the kernels clamp at +-448). The model reads
+                # layer._fp8_out_scale as the per-row scale.
                 fp8_out = (
                     getattr(layer, "fp8_out_for_o_proj", False)
                     and self.kv_cache_dtype == fp8_dtype
