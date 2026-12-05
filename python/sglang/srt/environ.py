@@ -1167,6 +1167,9 @@ class Envs:
     SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT = EnvStr("")
     # Calibration only: directory for per-layer decode attention-output statistics (max |out|, sub-normal fractions).
     SGLANG_GFX1250_ATTN_OUT_STATS = EnvStr("")
+    # Numerics check run only (with ATTN_FP8_OUT + ATTN_OUT_STATS): decode attention also writes the bf16 output, and
+    # the stats add per-layer RMS of (FP8 x scale - bf16) and of today's per-token quant path, both / RMS(bf16).
+    SGLANG_GFX1250_ATTN_FP8_OUT_CHECK = EnvBool(False)
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
     SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)

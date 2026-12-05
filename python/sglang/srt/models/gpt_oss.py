@@ -161,14 +161,29 @@ class _AttnOutStats:
         return st
 
     def __init__(self):
-        self.buf = None  # [amax, n_lt_2^-6, n_lt_2^-9, n_elems, calls] float64
+        # [amax, n_lt_2^-6, n_lt_2^-9, n_elems, calls, se_fp8, se_per_token, sum_ref^2] float64; the last three
+        # only with SGLANG_GFX1250_ATTN_FP8_OUT_CHECK (the backend then also writes the bf16 reference).
+        self.buf = None
 
     def update(self, attn_output: torch.Tensor, attn) -> None:
         if self.buf is None:
-            self.buf = torch.zeros(5, dtype=torch.float64, device=attn_output.device)
-        a = attn_output.float().abs()
+            self.buf = torch.zeros(8, dtype=torch.float64, device=attn_output.device)
+        a = attn_output.float()
         if attn_output.dtype == torch.float8_e4m3fn:
             a = a * attn._fp8_out_scale.float()
+            ref = getattr(attn, "_fp8_check_ref", None)
+            if ref is not None:
+                from sglang.srt.layers.quantization.gfx1250_dense_fp8 import (
+                    quantize_activation_per_token,
+                )
+
+                r = ref.float().reshape(a.shape)
+                xq, xs = quantize_activation_per_token(ref.reshape(a.shape[0], -1))
+                pt = (xq.float() * xs.float().reshape(-1, 1)).reshape(a.shape)
+                self.buf[5] += (a - r).pow(2).sum().double()
+                self.buf[6] += (pt - r).pow(2).sum().double()
+                self.buf[7] += r.pow(2).sum().double()
+        a = a.abs()
         self.buf[0:1] = torch.maximum(self.buf[0:1], a.amax().double().reshape(1))
         self.buf[1] += (a < 2.0**-6).sum().double()
         self.buf[2] += (a < 2.0**-9).sum().double()
@@ -189,9 +204,12 @@ class _AttnOutStats:
                 rows = {}
                 for lid, st in sorted(cls._layers.items()):
                     if st.buf is not None:
-                        amax, lt6, lt9, n, calls = st.buf.tolist()
+                        amax, lt6, lt9, n, calls, se8, sept, sref = st.buf.tolist()
                         rows[lid] = dict(amax=amax, frac_lt_2m6=lt6 / max(n, 1), frac_lt_2m9=lt9 / max(n, 1),
                                          elems=n, calls=calls)
+                        if sref > 0:
+                            rows[lid].update(rms_fp8_vs_bf16=(se8 / sref) ** 0.5,
+                                             rms_per_token_vs_bf16=(sept / sref) ** 0.5)
                 with open(path + ".tmp", "w") as f:
                     json.dump(rows, f, indent=1)
                 os.replace(path + ".tmp", path)
