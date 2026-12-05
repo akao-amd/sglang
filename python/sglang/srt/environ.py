@@ -1163,6 +1163,10 @@ class Envs:
     # (output_scale = v_descale: ~a convex combination of V, so within V's FP8 range up to a few % from FP8-rounded
     # P, which the kernels clamp at +-448), replacing the standalone per-token quant before o_proj. Off by default.
     SGLANG_GFX1250_ATTN_FP8_OUT = EnvBool(False)
+    # With SGLANG_GFX1250_ATTN_FP8_OUT: output_scale = v_descale * 2^-shift; one int or one per layer (comma list).
+    SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT = EnvStr("")
+    # Calibration only: directory for per-layer decode attention-output statistics (max |out|, sub-normal fractions).
+    SGLANG_GFX1250_ATTN_OUT_STATS = EnvStr("")
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
     SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)
