@@ -1154,6 +1154,11 @@ class Envs:
     # With SGLANG_32K_DENSE_FP8, also o_proj. Off by default: its BF16 attention output needs a standalone
     # per-token quant, which costs more than the FP8 GEMM saves at decode M <= 44 (REQ_02).
     SGLANG_32K_DENSE_FP8_O_PROJ = EnvBool(False)
+    # gfx1250: with --enable-aiter-allreduce-fusion, run the fused all-reduce + residual add + RMSNorm as AITER's
+    # Lamport one-shot kernel wherever it takes the call (ca_comm.should_lamport_ar_rms, shapes only, so every
+    # rank picks the same route), and hand qkv_proj its per-token FP8 input from the same kernel when the
+    # attention input asks for "fp8_per_token" (SGLANG_32K_DENSE_FP8). Off by default (opt_weekend, ow_opus).
+    SGLANG_GFX1250_LAMPORT_AR_RMS = EnvBool(False)
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
     SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)

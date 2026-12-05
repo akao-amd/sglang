@@ -402,8 +402,17 @@ def _run_entry(
             if result is not None:
                 return result
             for fused in carried_fusions:
+                quant_kw = (
+                    {"quant_format": call.get("quant_format", "")}
+                    if getattr(fused, "accepts_quant_format", False)
+                    else {}
+                )
                 result = fused(
-                    owed, residual, forward_batch, call.get("post_residual_addition")
+                    owed,
+                    residual,
+                    forward_batch,
+                    call.get("post_residual_addition"),
+                    **quant_kw,
                 )
                 if result is not None:
                     return result
