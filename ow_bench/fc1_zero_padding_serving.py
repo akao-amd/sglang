@@ -42,6 +42,9 @@ def main():
                     assert bound["N"] == 3072 and bound["K"] == 2944
                     assert bound["BLOCK_M"] == 32 and bound["BLOCK_N"] == 128
                     assert bound["ROW_TILE_FACTOR"] == 2 and bound["num_warps"] == 4
+                    expected_n = 23 if bound["ZERO_PAD_N"] else 24
+                    assert bound["grid_n"] == expected_n
+                    assert grid == (bound["grid_m"] * expected_n,)
                     state["launches"] += 1
                     state["enabled_launches"] += int(bound["ZERO_PAD_N"])
                 else:
