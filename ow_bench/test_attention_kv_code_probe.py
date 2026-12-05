@@ -263,7 +263,7 @@ def test_actual_backend_hook_preserves_return(enabled):
 
 
 @pytest.mark.parametrize(
-    "kind", ("capturing", "decode", "speculative", "sliding", "full")
+    "kind", ("capturing", "decode", "speculative", "sliding", "warmup", "full")
 )
 def test_actual_entry_guards_and_argument_routing(monkeypatch, kind):
     seen = []
@@ -274,11 +274,15 @@ def test_actual_entry_guards_and_argument_routing(monkeypatch, kind):
     )
     runtime = ModuleType("sglang.srt.runtime_context")
     runtime.get_parallel = lambda: NS(attn_tp_size=2, attn_tp_rank=1)
+    runtime.get_exec = lambda: NS(
+        graph=NS(cuda_graph_config=NS(prefill=NS(backend="disabled")))
+    )
     monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
     batch = NS(
         forward_mode=NS(name="DECODE" if kind == "decode" else "EXTEND"),
         spec_info=object() if kind == "speculative" else None,
         seq_lens_cpu=torch.tensor([24065]),
+        req_pool_indices_cpu=None if kind == "warmup" else torch.tensor([7]),
     )
     layer = NS(layer_id=1, sliding_window_size=2047 if kind == "sliding" else -1)
     args = [object(), layer, batch] + [object() for _ in range(5)]
@@ -293,6 +297,126 @@ def test_actual_entry_guards_and_argument_routing(monkeypatch, kind):
                 ("key", "value", "table", "k_scale", "v_scale"), args[3:]
             )
         )
+
+
+@pytest.mark.parametrize("marker", ("missing", "none"))
+def test_warmup_skips_initialization_and_all_cache_access(monkeypatch, marker):
+    # The returned failure occurred on the 16384-token eager capture warmup.
+    table = np.zeros((1, 256), dtype=np.int32)
+    with pytest.raises(AssertionError, match="Aliased full-page sample"):
+        PROBE.page_sample_plan([16384], table, 512, 8192)
+    monkeypatch.setattr(PROBE, "_PROBE", None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def forbidden(*a, **k):
+        raise AssertionError("warmup touched initialization, KV or scale")
+
+    monkeypatch.setattr(PROBE, "KVCodeProbe", forbidden)
+    monkeypatch.setattr(torch, "index_select", forbidden)
+    batch = NS(forward_mode=NS(name="EXTEND"), spec_info=None)
+    if marker == "none":
+        batch.req_pool_indices_cpu = None
+    PROBE.record_full_kv_codes(
+        object(),
+        NS(layer_id=1, sliding_window_size=-1),
+        batch,
+        object(),
+        object(),
+        object(),
+        object(),
+        object(),
+    )
+    assert PROBE._PROBE is None
+
+
+@pytest.mark.parametrize("graph_backend", ("breakable", "full"))
+def test_live_graph_misconfiguration_rejects_before_initialization(
+    monkeypatch, graph_backend
+):
+    monkeypatch.setattr(PROBE, "_PROBE", None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    runtime = ModuleType("sglang.srt.runtime_context")
+    runtime.get_parallel = lambda: NS(attn_tp_size=2, attn_tp_rank=1)
+    runtime.get_exec = lambda: NS(
+        graph=NS(cuda_graph_config=NS(prefill=NS(backend=graph_backend)))
+    )
+    monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
+    batch = NS(
+        forward_mode=NS(name="EXTEND"),
+        spec_info=None,
+        req_pool_indices_cpu=torch.tensor([7]),
+        seq_lens_cpu=torch.tensor([16384]),
+    )
+    with pytest.raises(
+        AssertionError, match="resolved --cuda-graph-backend-prefill=disabled"
+    ):
+        PROBE.record_full_kv_codes(
+            object(),
+            NS(layer_id=1, sliding_window_size=-1),
+            batch,
+            object(),
+            object(),
+            object(),
+            object(),
+            object(),
+        )
+    assert PROBE._PROBE is None
+
+
+def test_actual_dummy_and_live_request_marker_contract():
+    runner = ast.parse(
+        (
+            ROOT
+            / "python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py"
+        ).read_text()
+    )
+    prepare = next(
+        n
+        for n in ast.walk(runner)
+        if isinstance(n, ast.FunctionDef) and n.name == "capture_prepare"
+    )
+    call = next(
+        n
+        for n in ast.walk(prepare)
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "ForwardBatch"
+    )
+    assert "req_pool_indices_cpu" not in {k.arg for k in call.keywords}
+    fields = ast.parse(
+        (ROOT / "python/sglang/srt/model_executor/forward_batch_info.py").read_text()
+    )
+    cls = next(
+        n
+        for n in fields.body
+        if isinstance(n, ast.ClassDef) and n.name == "ForwardBatch"
+    )
+    marker = next(
+        n
+        for n in cls.body
+        if isinstance(n, ast.AnnAssign)
+        and ast.unparse(n.target) == "req_pool_indices_cpu"
+    )
+    assert ast.literal_eval(marker.value) is None
+    real = next(
+        n
+        for n in ast.walk(fields)
+        if isinstance(n, ast.Call)
+        and ast.unparse(n.func) == "cls"
+        and any(k.arg == "req_pool_indices_cpu" for k in n.keywords)
+    )
+    keyword = next(k for k in real.keywords if k.arg == "req_pool_indices_cpu")
+    assert "getattr(batch, 'req_pool_indices_cpu', None)" in ast.unparse(keyword.value)
+    assert "batch.forward_mode.is_extend_without_speculative()" in ast.unparse(
+        keyword.value
+    )
+    model = ast.parse(
+        (ROOT / "python/sglang/srt/model_executor/model_runner.py").read_text()
+    )
+    dummy = next(
+        n
+        for n in ast.walk(model)
+        if isinstance(n, ast.FunctionDef) and n.name == "prepare_dummy_forward_batch"
+    )
+    assert "req_pool_indices_cpu" not in ast.unparse(dummy)
 
 
 def test_completion_requires_every_layer_and_threshold(tmp_path, monkeypatch):

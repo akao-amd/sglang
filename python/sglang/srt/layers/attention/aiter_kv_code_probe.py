@@ -254,6 +254,22 @@ def record_full_kv_codes(backend, layer, batch, key, value, table, k_scale, v_sc
         return
     if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
         return
+    # Graph capture's eager warmup is EXTEND and is not stream-capturing.
+    # Its dummy batch has no scheduler-allocated CPU request slots. Require
+    # that live-request mirror before initializing the probe or touching KV.
+    request_slots = getattr(batch, "req_pool_indices_cpu", None)
+    if request_slots is None:
+        return
+    assert isinstance(request_slots, torch.Tensor)
+    assert request_slots.device.type == "cpu"
+    assert request_slots.dtype in (torch.int32, torch.int64)
+    assert request_slots.ndim == 1
+    assert request_slots.numel() == batch.seq_lens_cpu.numel()
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    assert (
+        get_exec().graph.cuda_graph_config.prefill.backend == "disabled"
+    ), "KV code probe requires resolved --cuda-graph-backend-prefill=disabled"
     global _PROBE
     if _PROBE is None:
         root = os.environ["SGLANG_GFX1250_KV_CODE_PROBE_OUT"]
@@ -262,8 +278,6 @@ def record_full_kv_codes(backend, layer, batch, key, value, table, k_scale, v_sc
             "/model/gpt-oss-120b-w-mxfp4-a-fp8/config.json",
         )
         _PROBE = KVCodeProbe(root, config)
-    from sglang.srt.runtime_context import get_parallel
-
     parallel = get_parallel()
     assert parallel.attn_tp_size == 2
     _PROBE.observe(
