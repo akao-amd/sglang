@@ -383,6 +383,7 @@ def aiter_w4a8_gfx1250_forward(
 
     if hidden_states.shape[0] == 0:
         return hidden_states.new_empty(hidden_states.shape)
+    original_hidden_shape = hidden_states.shape
     fused_gather_quant = (
         _FUSED_GATHER_QUANT
         and not _KERNEL_GATHER
@@ -487,7 +488,7 @@ def aiter_w4a8_gfx1250_forward(
     if (
         _ZERO_PAD_FC1_K
         and zero_padded_hidden_size == 2880
-        and hidden_states.shape == (168, 2880)
+        and original_hidden_shape == (168, 2880)
         and topk == 4
         and preshuffled
         and backend in (None, "gluon")
