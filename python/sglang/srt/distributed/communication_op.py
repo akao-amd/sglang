@@ -45,6 +45,19 @@ def tensor_model_parallel_fused_allreduce_rmsnorm(
     return get_tp_group().fused_allreduce_rmsnorm(input_, residual_inp_, weight_, eps)
 
 
+def tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_token(
+    input_: torch.Tensor,
+    residual_inp_: torch.Tensor,
+    weight_: torch.Tensor,
+    eps: float,
+):
+    """Fused TP all-reduce + RMSNorm + per-token FP8 (gfx1250 AITER Lamport kernel):
+    ``((x_fp8, scale [M, 1]), residual_out)``, or None when it does not take the call."""
+    return get_tp_group().fused_allreduce_rmsnorm_quant_per_token(
+        input_, residual_inp_, weight_, eps
+    )
+
+
 def tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_group(
     input_: torch.Tensor,
     residual_inp_: torch.Tensor,
