@@ -60,6 +60,7 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 
 
 @triton.jit
@@ -346,9 +347,8 @@ def aiter_w4a8_gfx1250_forward(
     preshuffled: bool = False,
     swizzle_mx_scale: Optional[str] = None,
     pad_hidden_to: Optional[int] = None,
-    dispatched: Optional[
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-    ] = None,
+    dispatched: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    intermediate_size: Optional[int] = None,
 ) -> torch.Tensor:
     """MXFP4 W4A8 GPT-OSS MoE forward for gfx1250 via aiter triton
     ``moe_gemm_a8w4``.
@@ -466,6 +466,21 @@ def aiter_w4a8_gfx1250_forward(
     # GEMM1: FP8 activations x MXFP4 weights, fused SwiGLU, requantize the
     # intermediate to FP8 using the down_proj activation scale (a2_scale) so
     # GEMM2 can consume it directly.
+    fc1_padding = {}
+    if (
+        _ZERO_PAD_FC1
+        and intermediate_size == 1440
+        and hidden_states.shape[0] == 168
+        and topk == 4
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and expert_map is None
+        and dispatched is None
+    ):
+        # Loader metadata declares zero gate/up weights and bias after this
+        # original width. Shape alone does not establish a padding contract.
+        fc1_padding["zero_padded_N"] = 2 * intermediate_size
     intermediate_cache1 = moe_gemm_a8w4(
         x_fp8,
         w13_weight,
@@ -485,6 +500,7 @@ def aiter_w4a8_gfx1250_forward(
         limit=gemm1_limit,
         preshuffled=preshuffled,
         backend=backend,
+        **fc1_padding,
     )
 
     # GEMM2: down projection, scatter back to token order and apply the router
@@ -540,6 +556,7 @@ class FlydslW4A8Weights:
     gluon_w2: torch.Tensor
     gluon_w2_scale: torch.Tensor
     gluon_w2_bias: torch.Tensor
+    intermediate_size: Optional[int] = None
 
 
 def _pad_dim(t: torch.Tensor, dim: int, size: int, value) -> torch.Tensor:
@@ -647,6 +664,7 @@ def prepare_w4a8_gfx1250_flydsl_weights(
         hidden_size=hidden,
         hidden_size_padded=hidden_pad,
         gluon_hidden=-(-hidden // _GLUON_K_ALIGN) * _GLUON_K_ALIGN,
+        intermediate_size=inter,
         w13=w13,
         w13_scale=w13_scale,
         w13_bias=w13_bias,
