@@ -184,6 +184,12 @@ from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
 
+# Private diagnostic topic; synchronize/sample only when explicitly requested.
+if os.environ.get("SGLANG_GFX1250_KV_CODE_PROBE_OUT"):
+    from sglang.srt.layers.attention.aiter_kv_code_probe import record_full_kv_codes
+else:
+    record_full_kv_codes = None
+
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
@@ -2167,6 +2173,17 @@ class AiterAttnBackend(AttentionBackend):
             v_descale=v_descale,
             sinks=sinks,
         )
+        if record_full_kv_codes is not None:
+            record_full_kv_codes(
+                self,
+                layer,
+                forward_batch,
+                k_paged,
+                v_paged,
+                pt,
+                k_descale,
+                v_descale,
+            )
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _resolve_v2_num_draft_tokens(
