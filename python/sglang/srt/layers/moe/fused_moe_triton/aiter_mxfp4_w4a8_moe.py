@@ -61,6 +61,7 @@ _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
 _SOURCE_FP8_GATHER = envs.SGLANG_GFX1250_W4A8_SOURCE_FP8_GATHER.get()
+_SOURCE_FP8_TOPK_QUANT = envs.SGLANG_GFX1250_W4A8_SOURCE_FP8_TOPK_QUANT.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 _ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
@@ -393,6 +394,21 @@ def prepare_w4a8_gfx1250_weights(
     )
 
 
+def _source_fp8_topk_quant_ok(routing_mod, router_logits, source_gather, renormalize):
+    """Admit source quantization only on the existing flat decode routing path."""
+    return bool(
+        _SOURCE_FP8_TOPK_QUANT
+        and source_gather
+        and renormalize
+        and (router_logits.shape == (168, 128))
+        and (router_logits.dtype in (torch.float32, torch.bfloat16))
+        and (router_logits.stride(-1) == 1)
+        and getattr(routing_mod, "_GPT_OSS_FUSED_ROUTING", False)
+        and (not getattr(routing_mod, "_USE_HERD", False))
+        and (routing_mod.get_arch() == "gfx1250")
+    )
+
+
 def aiter_w4a8_gfx1250_forward(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -478,6 +494,16 @@ def aiter_w4a8_gfx1250_forward(
             hidden_states, (0, pad_hidden_to - hidden_states.shape[-1])
         )
 
+    source_fp8_topk_quant = _source_fp8_topk_quant_ok(
+        routing_mod, router_logits, source_fp8_gather, renormalize
+    )
+    if source_fp8_topk_quant:
+        x_fp8 = torch.empty(
+            (hidden_states.shape[0], width),
+            dtype=torch.float8_e4m3fn,
+            device=hidden_states.device,
+        )
+
     if dispatched is not None:
         if expert_map is None:
             raise ValueError("dispatched rows need the EP expert_map")
@@ -513,14 +539,22 @@ def aiter_w4a8_gfx1250_forward(
         # corresponds to applying softmax to the top-k selection inside the
         # kernel (sm_first=False).
         routing_data, gather_idx, scatter_idx = routing_mod.routing(
-            router_logits, topk, sm_first=not renormalize
+            router_logits,
+            topk,
+            sm_first=not renormalize,
+            **(
+                {"source_quant": (hidden_states, a13_scale, x_fp8)}
+                if source_fp8_topk_quant
+                else {}
+            ),
         )
         gate_valid = None
     gammas = routing_data.gate_scal
 
     if source_fp8_gather:
         # Reuse the quantize/pad kernel on source rows. FC1 gathers FP8 rows.
-        x_fp8 = _gather_pad_static_fp8(hidden_states, None, topk, a13_scale, width)
+        if not source_fp8_topk_quant:
+            x_fp8 = _gather_pad_static_fp8(hidden_states, None, topk, a13_scale, width)
         gemm1_gather = gather_idx
     elif fused_gather_quant:
         x_fp8 = _gather_pad_static_fp8(

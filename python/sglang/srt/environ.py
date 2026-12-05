@@ -1273,6 +1273,7 @@ class Envs:
     SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT = EnvBool(False)
     # Quantize source rows once, then gather in paired sparse FC1 at TP2 c168.
     SGLANG_GFX1250_W4A8_SOURCE_FP8_GATHER = EnvBool(False)
+    SGLANG_GFX1250_W4A8_SOURCE_FP8_TOPK_QUANT = EnvBool(False)
     # Skip the complete final zero-padding FC1 tile for the c168 TP2 Gluon
     # path. Requires original-intermediate metadata from prepared weights.
     SGLANG_GFX1250_W4A8_ZERO_PAD_FC1 = EnvBool(False)
