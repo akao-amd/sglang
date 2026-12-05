@@ -60,6 +60,50 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_FC1_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FC1_GATHER_QUANT.get()
+
+
+def _fc1_gather_quant_takes(
+    hidden_states,
+    w13_weight,
+    a13_scale,
+    routing_data,
+    topk,
+    width,
+    backend,
+    preshuffled,
+    swizzle_mx_scale,
+    expert_map,
+    dispatched,
+    apply_router_weight_on_input,
+):
+    """BRIEF.md v1: opt-in BF16 FC1 gather/quant at the tested TP2 shapes.
+
+    The remaining cases use the existing sorted FP8 or plain-Triton gather
+    path. Weight views keep their physical K padding; width is logical K.
+    """
+    return (
+        _FC1_GATHER_QUANT
+        and not _KERNEL_GATHER
+        and backend in (None, "gluon")
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and expert_map is None
+        and dispatched is None
+        and not apply_router_weight_on_input
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and hidden_states.shape[0] in (8, 44, 168)
+        and hidden_states.shape[-1] == 2880
+        and width == 2944
+        and topk == routing_data.n_expts_act == 4
+        and routing_data.n_expts_tot == w13_weight.shape[0] == 128
+        and routing_data.block_m == 16
+        and w13_weight.shape[-1] * 16 == 3072
+        and w13_weight.shape[-2] // 8 >= width
+        and a13_scale.numel() == 1
+        and a13_scale.dtype == torch.float32
+    )
 
 
 @triton.jit
@@ -346,9 +390,7 @@ def aiter_w4a8_gfx1250_forward(
     preshuffled: bool = False,
     swizzle_mx_scale: Optional[str] = None,
     pad_hidden_to: Optional[int] = None,
-    dispatched: Optional[
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-    ] = None,
+    dispatched: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """MXFP4 W4A8 GPT-OSS MoE forward for gfx1250 via aiter triton
     ``moe_gemm_a8w4``.
@@ -386,12 +428,7 @@ def aiter_w4a8_gfx1250_forward(
         and not apply_router_weight_on_input
         and hidden_states.stride(-1) == 1
     )
-    if fused_gather_quant:
-        width = max(pad_hidden_to or 0, hidden_states.shape[-1])
-    elif pad_hidden_to and pad_hidden_to > hidden_states.shape[-1]:
-        hidden_states = torch.nn.functional.pad(
-            hidden_states, (0, pad_hidden_to - hidden_states.shape[-1])
-        )
+    width = max(pad_hidden_to or 0, hidden_states.shape[-1])
 
     if dispatched is not None:
         if expert_map is None:
@@ -433,8 +470,38 @@ def aiter_w4a8_gfx1250_forward(
         gate_valid = None
     gammas = routing_data.gate_scal
 
-    if fused_gather_quant:
-        x_fp8 = _gather_pad_static_fp8(
+    fc1_gather_quant = _fc1_gather_quant_takes(
+        hidden_states,
+        w13_weight,
+        a13_scale,
+        routing_data,
+        topk,
+        width,
+        backend,
+        preshuffled,
+        swizzle_mx_scale,
+        expert_map,
+        dispatched,
+        apply_router_weight_on_input,
+    )
+    if (
+        not fused_gather_quant
+        and not fc1_gather_quant
+        and width > hidden_states.shape[-1]
+    ):
+        hidden_states = torch.nn.functional.pad(
+            hidden_states, (0, width - hidden_states.shape[-1])
+        )
+
+    gemm1_kwargs = {}
+    if fc1_gather_quant:
+        # Keep source width 2880 in the activation descriptor. AITER uses
+        # logical K2944 for the weight loop and zeroes the remaining columns.
+        gemm1_input = hidden_states
+        gemm1_gather = gather_idx
+        gemm1_kwargs["gather_quant_k"] = width
+    elif fused_gather_quant:
+        gemm1_input = _gather_pad_static_fp8(
             hidden_states, gather_idx, topk, a13_scale, width
         )
         gemm1_gather = None
@@ -446,7 +513,7 @@ def aiter_w4a8_gfx1250_forward(
     ):
         # Downcast the num_tokens rows, and let GEMM 1 gather them: cheaper than
         # gathering then downcasting num_tokens * topk bf16 rows.
-        x_fp8 = downcast_to_static_fp8(hidden_states, a13_scale)
+        gemm1_input = downcast_to_static_fp8(hidden_states, a13_scale)
         gemm1_gather = gather_idx
     else:
         # gfx1250: the gluon in-kernel gather is broken, so we pass
@@ -460,14 +527,14 @@ def aiter_w4a8_gfx1250_forward(
         if apply_router_weight_on_input:
             # Router weights must be applied in bf16 before quantization.
             x = x * gammas[:, None].to(x.dtype)
-        x_fp8 = downcast_to_static_fp8(x, a13_scale)
+        gemm1_input = downcast_to_static_fp8(x, a13_scale)
         gemm1_gather = None
 
     # GEMM1: FP8 activations x MXFP4 weights, fused SwiGLU, requantize the
     # intermediate to FP8 using the down_proj activation scale (a2_scale) so
     # GEMM2 can consume it directly.
     intermediate_cache1 = moe_gemm_a8w4(
-        x_fp8,
+        gemm1_input,
         w13_weight,
         None,
         w13_weight_scale,
@@ -479,12 +546,13 @@ def aiter_w4a8_gfx1250_forward(
         scatter_indx=None,
         gammas=None,
         swizzle_mx_scale=swizzle_mx_scale,
-        out_dtype=x_fp8.dtype,
+        out_dtype=torch.float8_e4m3fn,
         apply_swiglu=True,
         alpha=gemm1_alpha,
         limit=gemm1_limit,
         preshuffled=preshuffled,
         backend=backend,
+        **gemm1_kwargs,
     )
 
     # GEMM2: down projection, scatter back to token order and apply the router

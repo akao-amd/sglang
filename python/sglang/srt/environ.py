@@ -1254,6 +1254,10 @@ class Envs:
     # expert-sorted rows, zero-pads them to the gluon K and downcasts them to static fp8,
     # in place of pad + index math + gather + downcast (six kernels per layer at decode).
     SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT = EnvBool(False)
+    # opt_weekend BRIEF.md v1: TP2 GPT-OSS FC1 gathers BF16 rows and quantizes
+    # them in the gluon decode prologue. Requires AITER gather_quant_k support;
+    # limited to preshuffled TP2 weights and the tested 8/44/168 token batches.
+    SGLANG_GFX1250_W4A8_FC1_GATHER_QUANT = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE routes from the raw router logits itself: bypass the
     # model's TopK (one top-k softmax kernel and its glue per layer that nothing reads).
     SGLANG_GFX1250_W4A8_BYPASS_TOPK = EnvBool(False)
