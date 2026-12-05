@@ -60,6 +60,7 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_SOURCE_FP8_GATHER = envs.SGLANG_GFX1250_W4A8_SOURCE_FP8_GATHER.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 _ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
@@ -98,7 +99,10 @@ def _gather_pad_static_fp8_kernel(
     # downcast_to_static_fp8 computes it, and zeros from cols to the padded width.
     r = tl.program_id(0).to(tl.int64)
     # gather_idx may be uint16 (aiter routing picks the narrowest index type)
-    src = (tl.load(gather_idx_ptr + r).to(tl.int32) // topk).to(tl.int64)
+    if gather_idx_ptr is None:
+        src = r
+    else:
+        src = (tl.load(gather_idx_ptr + r).to(tl.int32) // topk).to(tl.int64)
     # Under EP, ep_sort_routing leaves sentinel-bin entries unwritten; the GEMMs never
     # read those rows, but the load must stay in bounds.
     src = tl.minimum(tl.maximum(src, 0), rows - 1)
@@ -115,16 +119,19 @@ def _gather_pad_static_fp8_kernel(
 
 def _gather_pad_static_fp8(
     x: torch.Tensor,
-    gather_idx: torch.Tensor,
+    gather_idx: Optional[torch.Tensor],
     topk: int,
     scale: torch.Tensor,
     width: int,
 ) -> torch.Tensor:
     """fp8 rows x[gather_idx // topk] zero-padded to width, in one kernel: the same values as
-    downcast_to_static_fp8(pad(x, width)[gather_idx // topk], scale)."""
+    downcast_to_static_fp8(pad(x, width)[gather_idx // topk], scale).
+    With gather_idx=None, quantize and pad each source row once."""
     assert x.stride(-1) == 1 and scale.numel() == 1
     out = torch.empty(
-        (gather_idx.shape[0], width), dtype=torch.float8_e4m3fn, device=x.device
+        (x.shape[0] if gather_idx is None else gather_idx.shape[0], width),
+        dtype=torch.float8_e4m3fn,
+        device=x.device,
     )
     if out.shape[0]:
         _gather_pad_static_fp8_kernel[(out.shape[0],)](
@@ -141,6 +148,50 @@ def _gather_pad_static_fp8(
             BLOCK_N=triton.next_power_of_2(width),
         )
     return out
+
+
+def _source_fp8_gather_ok(
+    hidden_states,
+    router_logits,
+    topk,
+    w13_weight,
+    w2_weight,
+    a13_scale,
+    a2_scale,
+    backend,
+    preshuffled,
+    swizzle_mx_scale,
+    pad_hidden_to,
+    intermediate_size,
+    expert_map,
+    dispatched,
+    apply_router_weight_on_input,
+):
+    """Select only the primary TP2 source-row FP8 gather contract."""
+    return (
+        _SOURCE_FP8_GATHER
+        and _ZERO_PAD_FC1
+        and not _KERNEL_GATHER
+        and hidden_states.shape == (168, 2880)
+        and hidden_states.is_contiguous()
+        and hidden_states.dtype == torch.bfloat16
+        and router_logits is not None
+        and router_logits.shape == (168, 128)
+        and topk == 4
+        and intermediate_size == 1440
+        and pad_hidden_to == 2944
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and w13_weight.shape[0] == w2_weight.shape[0] == 128
+        and w13_weight.shape[-1] == 192
+        and w2_weight.shape[-1] == 180
+        and a13_scale.numel() == a2_scale.numel() == 1
+        and a13_scale.dtype == a2_scale.dtype == torch.float32
+        and expert_map is None
+        and dispatched is None
+        and not apply_router_weight_on_input
+    )
 
 
 def _import_aiter_w4a8():
@@ -397,13 +448,30 @@ def aiter_w4a8_gfx1250_forward(
 
     if hidden_states.shape[0] == 0:
         return hidden_states.new_empty(hidden_states.shape)
+    source_fp8_gather = _source_fp8_gather_ok(
+        hidden_states,
+        router_logits,
+        topk,
+        w13_weight,
+        w2_weight,
+        a13_scale,
+        a2_scale,
+        backend,
+        preshuffled,
+        swizzle_mx_scale,
+        pad_hidden_to,
+        intermediate_size,
+        expert_map,
+        dispatched,
+        apply_router_weight_on_input,
+    )
     fused_gather_quant = (
         _FUSED_GATHER_QUANT
         and not _KERNEL_GATHER
         and not apply_router_weight_on_input
         and hidden_states.stride(-1) == 1
     )
-    if fused_gather_quant:
+    if source_fp8_gather or fused_gather_quant:
         width = max(pad_hidden_to or 0, hidden_states.shape[-1])
     elif pad_hidden_to and pad_hidden_to > hidden_states.shape[-1]:
         hidden_states = torch.nn.functional.pad(
@@ -450,7 +518,11 @@ def aiter_w4a8_gfx1250_forward(
         gate_valid = None
     gammas = routing_data.gate_scal
 
-    if fused_gather_quant:
+    if source_fp8_gather:
+        # Reuse the quantize/pad kernel on source rows. FC1 gathers FP8 rows.
+        x_fp8 = _gather_pad_static_fp8(hidden_states, None, topk, a13_scale, width)
+        gemm1_gather = gather_idx
+    elif fused_gather_quant:
         x_fp8 = _gather_pad_static_fp8(
             hidden_states, gather_idx, topk, a13_scale, width
         )
@@ -497,6 +569,8 @@ def aiter_w4a8_gfx1250_forward(
         # Loader metadata declares zero gate/up weights and bias after this
         # original width. Shape alone does not establish a padding contract.
         fc1_padding["zero_padded_N"] = 2 * intermediate_size
+    if source_fp8_gather:
+        fc1_padding["source_fp8_gather"] = True
     intermediate_cache1 = moe_gemm_a8w4(
         x_fp8,
         w13_weight,
