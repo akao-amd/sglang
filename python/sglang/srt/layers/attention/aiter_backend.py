@@ -6105,7 +6105,7 @@ class AiterAttnBackend(AttentionBackend):
                         shift = getattr(layer, "fp8_out_shift", 0)
                         out_scale = (v_descale.float() * (2.0**-shift)).reshape(-1)
                         layer._fp8_out_scale_t = out_scale
-                unified_attention(
+                ua_kwargs = dict(
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
                         -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
@@ -6113,7 +6113,6 @@ class AiterAttnBackend(AttentionBackend):
                     v=v_cache.view(
                         -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
                     ),
-                    out=out_buf.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                     cu_seqlens_q=self.forward_metadata.qo_indptr,
                     seqused_k=forward_batch.seq_lens,
                     max_seqlen_q=self.forward_metadata.max_q_len,
@@ -6127,8 +6126,19 @@ class AiterAttnBackend(AttentionBackend):
                     k_descale=k_descale,
                     v_descale=v_descale,
                     sinks=sinks,
+                )
+                unified_attention(
+                    out=out_buf.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                    **ua_kwargs,
                     **({"output_scale": out_scale} if fp8_out else {}),
                 )
+                if fp8_out and envs.SGLANG_GFX1250_ATTN_FP8_OUT_CHECK.get():
+                    # Numerics check run only: also produce today's bf16 output into o, for the model's
+                    # per-layer RMS comparison (SGLANG_GFX1250_ATTN_OUT_STATS).
+                    unified_attention(
+                        out=o.view(-1, layer.tp_q_head_num, layer.v_head_dim), **ua_kwargs
+                    )
+                    layer._fp8_check_ref = o
                 if fp8_out:
                     layer._fp8_out_scale = out_scale
                     o = out_buf
