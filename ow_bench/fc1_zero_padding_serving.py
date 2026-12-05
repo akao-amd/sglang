@@ -22,7 +22,9 @@ def main():
         action="store_true",
         help="Compare declared FC2 zero weight padding with B8 FC1 retained in both arms",
     )
+    parser.add_argument("--fc2-long-k-tile", action="store_true")
     args = parser.parse_args()
+    assert not (args.fc2_zero_weight_k and args.fc2_long_k_tile)
     if args.output.exists():
         raise FileExistsError("Preserve prior evidence; use a new output path")
     from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -36,9 +38,12 @@ def main():
     routing_mod, original, quant = front._import_aiter_w4a8()
     kernel = mod._moe_gemm_a8w4_decode_gluon
     stages = []
+    raw_fc2 = []
     state = dict(
         expected=False,
         expected_zero_weight_k=False,
+        expected_long_k_tile=False,
+        long_k_launches=0,
         launches=0,
         enabled_launches=0,
         fc2_launches=0,
@@ -68,6 +73,11 @@ def main():
                         )
                     }
                 )
+                features["LONG_K_TILE"] = (
+                    not bound["APPLY_SWIGLU"]
+                    and bound["BLOCK_K"] == 512
+                    and bound["NUM_BUFFERS"] == 1
+                )
                 if features not in state["observed_features"]:
                     state["observed_features"].append(features)
                 if bound["APPLY_SWIGLU"]:
@@ -82,9 +92,14 @@ def main():
                     state["launches"] += 1
                     state["enabled_launches"] += int(bound["ZERO_PAD_N"])
                 else:
+                    raw_fc2.append(bound["Y"])
                     assert not bound["ZERO_PAD_N"]
                     assert bound["N"] == 2880 and bound["K"] == 1536
-                    expected_tiles = (16, 256, 256, 2, 4)
+                    expected_tiles = (
+                        (16, 256, 512, 1, 4)
+                        if state["expected_long_k_tile"]
+                        else (16, 256, 256, 2, 4)
+                    )
                     assert bound["WEIGHT_K_LIMIT"] == (
                         1440 if state["expected_zero_weight_k"] else 0
                     )
@@ -107,6 +122,7 @@ def main():
                     state["weight_limit_launches"] += int(
                         state["expected_zero_weight_k"]
                     )
+                    state["long_k_launches"] += int(state["expected_long_k_tile"])
                 return launch(*pos, **kwargs)
 
             return checked
@@ -188,6 +204,10 @@ def main():
     ), patch.object(mod, "_GPT_OSS_SPARSE_FC1_WMMA", True), patch.object(
         mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", True
     ), patch.object(
+        mod, "_GPT_OSS_FC2_LONG_K_TILE", False
+    ), patch.object(
+        front, "_ZERO_PAD_FC1", True
+    ), patch.object(
         front, "_ZERO_PAD_FC2_K", False
     ), patch.object(
         front, "_import_aiter_w4a8", lambda: (routing_mod, collect, quant)
@@ -220,13 +240,23 @@ def main():
                         router = logits(pattern, gen)
 
                         def forward(enabled):
-                            state["expected"] = bool(enabled or args.fc2_zero_weight_k)
+                            state["expected"] = bool(
+                                enabled
+                                or args.fc2_zero_weight_k
+                                or args.fc2_long_k_tile
+                            )
                             front._ZERO_PAD_FC1 = state["expected"]
                             state["expected_zero_weight_k"] = bool(
-                                args.fc2_zero_weight_k and enabled
+                                (args.fc2_zero_weight_k and enabled)
+                                or args.fc2_long_k_tile
                             )
+                            state["expected_long_k_tile"] = bool(
+                                args.fc2_long_k_tile and enabled
+                            )
+                            mod._GPT_OSS_FC2_LONG_K_TILE = state["expected_long_k_tile"]
                             front._ZERO_PAD_FC2_K = state["expected_zero_weight_k"]
                             stages.clear()
+                            raw_fc2.clear()
                             output = front.aiter_w4a8_gfx1250_forward(
                                 hidden_states=hidden,
                                 router_logits=router,
@@ -238,7 +268,8 @@ def main():
                                 **gemm_kwargs,
                             )
                             assert len(stages) == 2
-                            return stages[0], output
+                            assert len(raw_fc2) == 1
+                            return stages[0], raw_fc2[0], output
 
                         expected = forward(False)
                         actual = forward(True)
@@ -271,6 +302,7 @@ def main():
                                 pattern=pattern,
                                 status="pass",
                                 eager_exact=True,
+                                raw_fc2_exact=True,
                                 poisoned_graph_exact=True,
                                 changed_source_and_routing_exact=True,
                             )
@@ -278,14 +310,18 @@ def main():
             del prepared
     assert len(records) == 20 and state["enabled_launches"] > 0
     assert state["fc2_launches"] == 100
-    assert bool(state["weight_limit_launches"]) == args.fc2_zero_weight_k
+    assert bool(state["weight_limit_launches"]) == bool(
+        args.fc2_zero_weight_k or args.fc2_long_k_tile
+    )
+    assert state["long_k_launches"] == (40 if args.fc2_long_k_tile else 0)
     result = dict(
         brief="v1 + Amendment 1",
         status="pass",
         cases=records,
         launch_audit=state,
         fc2_zero_weight_k=args.fc2_zero_weight_k,
-        source="actual SGLang loader + Quark metadata + full frontend; both gather paths; FP8 FC1 and final BF16",
+        fc2_long_k_tile=args.fc2_long_k_tile,
+        source="actual SGLang loader + Quark metadata + full frontend; both gather paths; FP8 FC1, raw BF16 FC2 and final BF16",
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
