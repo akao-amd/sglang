@@ -17,6 +17,11 @@ from ow_bench.b8_audit import audit_flags
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--fc2-zero-weight-k",
+        action="store_true",
+        help="Compare declared FC2 zero weight padding with B8 FC1 retained in both arms",
+    )
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError("Preserve prior evidence; use a new output path")
@@ -31,7 +36,15 @@ def main():
     routing_mod, original, quant = front._import_aiter_w4a8()
     kernel = mod._moe_gemm_a8w4_decode_gluon
     stages = []
-    state = dict(expected=False, launches=0, enabled_launches=0, observed_features=[])
+    state = dict(
+        expected=False,
+        expected_zero_weight_k=False,
+        launches=0,
+        enabled_launches=0,
+        fc2_launches=0,
+        weight_limit_launches=0,
+        observed_features=[],
+    )
 
     class KernelAudit:
         def __getitem__(self, grid):
@@ -40,9 +53,25 @@ def main():
             def checked(*pos, **kwargs):
                 bound = dict(zip(kernel.arg_names, pos)) | kwargs
                 features = audit_flags(bound)
+                features.update(
+                    {
+                        key: bound[key]
+                        for key in (
+                            "N",
+                            "K",
+                            "BLOCK_M",
+                            "BLOCK_N",
+                            "BLOCK_K",
+                            "NUM_BUFFERS",
+                            "num_warps",
+                            "WEIGHT_K_LIMIT",
+                        )
+                    }
+                )
                 if features not in state["observed_features"]:
                     state["observed_features"].append(features)
                 if bound["APPLY_SWIGLU"]:
+                    assert bound["WEIGHT_K_LIMIT"] == 0
                     assert bound["ZERO_PAD_N"] == state["expected"]
                     assert bound["N"] == 3072 and bound["K"] == 2944
                     assert bound["BLOCK_M"] == 32 and bound["BLOCK_N"] == 128
@@ -54,6 +83,30 @@ def main():
                     state["enabled_launches"] += int(bound["ZERO_PAD_N"])
                 else:
                     assert not bound["ZERO_PAD_N"]
+                    assert bound["N"] == 2880 and bound["K"] == 1536
+                    expected_tiles = (16, 256, 256, 2, 4)
+                    assert bound["WEIGHT_K_LIMIT"] == (
+                        1440 if state["expected_zero_weight_k"] else 0
+                    )
+                    assert (
+                        tuple(
+                            bound[key]
+                            for key in (
+                                "BLOCK_M",
+                                "BLOCK_N",
+                                "BLOCK_K",
+                                "NUM_BUFFERS",
+                                "num_warps",
+                            )
+                        )
+                        == expected_tiles
+                    )
+                    assert bound["ROW_TILE_FACTOR"] == 1 and bound["grid_n"] == 12
+                    assert grid == (bound["grid_m"] * 12,)
+                    state["fc2_launches"] += 1
+                    state["weight_limit_launches"] += int(
+                        state["expected_zero_weight_k"]
+                    )
                 return launch(*pos, **kwargs)
 
             return checked
@@ -63,6 +116,9 @@ def main():
             assert (kwargs.get("zero_padded_N") == 2880) == state["expected"]
         else:
             assert "zero_padded_N" not in kwargs
+            assert kwargs.get("zero_padded_K") == (
+                1440 if state["expected_zero_weight_k"] else None
+            )
         result = original(*pos, **kwargs)
         stages.append(result)
         return result
@@ -132,6 +188,8 @@ def main():
     ), patch.object(mod, "_GPT_OSS_SPARSE_FC1_WMMA", True), patch.object(
         mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", True
     ), patch.object(
+        front, "_ZERO_PAD_FC2_K", False
+    ), patch.object(
         front, "_import_aiter_w4a8", lambda: (routing_mod, collect, quant)
     ):
         for seed in (51, 52):
@@ -162,8 +220,12 @@ def main():
                         router = logits(pattern, gen)
 
                         def forward(enabled):
-                            front._ZERO_PAD_FC1 = enabled
-                            state["expected"] = enabled
+                            state["expected"] = bool(enabled or args.fc2_zero_weight_k)
+                            front._ZERO_PAD_FC1 = state["expected"]
+                            state["expected_zero_weight_k"] = bool(
+                                args.fc2_zero_weight_k and enabled
+                            )
+                            front._ZERO_PAD_FC2_K = state["expected_zero_weight_k"]
                             stages.clear()
                             output = front.aiter_w4a8_gfx1250_forward(
                                 hidden_states=hidden,
@@ -215,11 +277,14 @@ def main():
                         )
             del prepared
     assert len(records) == 20 and state["enabled_launches"] > 0
+    assert state["fc2_launches"] == 100
+    assert bool(state["weight_limit_launches"]) == args.fc2_zero_weight_k
     result = dict(
         brief="v1 + Amendment 1",
         status="pass",
         cases=records,
         launch_audit=state,
+        fc2_zero_weight_k=args.fc2_zero_weight_k,
         source="actual SGLang loader + Quark metadata + full frontend; both gather paths; FP8 FC1 and final BF16",
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
