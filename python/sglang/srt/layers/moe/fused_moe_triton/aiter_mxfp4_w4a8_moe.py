@@ -61,6 +61,7 @@ _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
+_ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 
 
 @triton.jit
@@ -505,6 +506,21 @@ def aiter_w4a8_gfx1250_forward(
 
     # GEMM2: down projection, scatter back to token order and apply the router
     # weights (gammas) unless they were already applied on the input.
+    fc2_padding = {}
+    if (
+        _ZERO_PAD_FC2_K
+        and intermediate_size == 1440
+        and hidden_states.shape[0] == 168
+        and topk == 4
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and expert_map is None
+        and dispatched is None
+        and not apply_router_weight_on_input
+    ):
+        # Loader padding initializes trailing packed FP4 weight columns to zero.
+        fc2_padding["zero_padded_K"] = intermediate_size
     intermediate_cache3 = moe_gemm_a8w4(
         intermediate_cache1,
         w2_weight,
@@ -522,6 +538,7 @@ def aiter_w4a8_gfx1250_forward(
         gate_valid=gate_valid,
         preshuffled=preshuffled,
         backend=backend,
+        **fc2_padding,
     )
 
     return intermediate_cache3.contiguous()
