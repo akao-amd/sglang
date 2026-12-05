@@ -1159,6 +1159,10 @@ class Envs:
     # rank picks the same route), and hand qkv_proj its per-token FP8 input from the same kernel when the
     # attention input asks for "fp8_per_token" (SGLANG_32K_DENSE_FP8). Off by default (opt_weekend, ow_opus).
     SGLANG_GFX1250_LAMPORT_AR_RMS = EnvBool(False)
+    # gfx1250 gpt-oss with SGLANG_32K_DENSE_FP8_O_PROJ: decode attention writes the FP8 o_proj input itself
+    # (output_scale = v_descale; a convex combination of V stays in V's FP8 range), replacing the standalone
+    # per-token quant kernel before o_proj. Off by default (opt_weekend, ow_opus).
+    SGLANG_GFX1250_ATTN_FP8_OUT = EnvBool(False)
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
     SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)

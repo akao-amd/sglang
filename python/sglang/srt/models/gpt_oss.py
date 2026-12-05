@@ -481,6 +481,24 @@ class GptOssAttention(nn.Module):
             sliding_window_size=(sliding_window_size if use_sliding_window else -1),
         )
         self.layer_id = layer_id
+        # SGLANG_GFX1250_ATTN_FP8_OUT: the decode attention hands the FP8 o_proj its input directly.
+        self._attn_fp8_out_rows = None
+        if dense_fp8_o_proj_enabled() and envs.SGLANG_GFX1250_ATTN_FP8_OUT.get():
+            self.attn.fp8_out_for_o_proj = True
+
+    def _o_proj_input(self, attn_output: torch.Tensor):
+        """FP8 attention output (SGLANG_GFX1250_ATTN_FP8_OUT) -> the (x_fp8, x_scale[M]) tuple the FP8 o_proj
+        takes: every row has the attention's static scale v_descale. The rows buffer is made once, on the
+        first (eager warmup) call, and sliced afterwards, so a captured graph adds no fill kernel."""
+        if attn_output.dtype != torch.float8_e4m3fn:
+            return attn_output
+        m = attn_output.shape[0]
+        rows = self._attn_fp8_out_rows
+        if rows is None or rows.numel() < m:
+            scale = self.attn._fp8_out_scale.reshape(1).float()
+            rows = scale.expand(max(m, 4096)).contiguous()
+            self._attn_fp8_out_rows = rows
+        return attn_output, rows[:m]
 
     def forward_prepare(
         self,
@@ -520,7 +538,7 @@ class GptOssAttention(nn.Module):
             sinks=self.sinks,
             save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
         )
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(self._o_proj_input(attn_output))
         return output
 
     def forward(
