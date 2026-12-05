@@ -112,6 +112,8 @@ def fused_attn_input(
     if (
         quant_format == "fp8_per_token"
         and _use_aiter
+        # the same opt-out as the per-group fused quant above
+        and not get_bool_env_var("SGLANG_DISABLE_FUSED_AR_QUANT", default="false")
         and hasattr(plan.norm, "forward_with_allreduce_fusion_quant_per_token")
     ):
         # gfx1250 (SGLANG_GFX1250_LAMPORT_AR_RMS): the per-token FP8 input the
