@@ -60,6 +60,7 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_GATHER_COLUMN_TILES = envs.SGLANG_GFX1250_W4A8_GATHER_COLUMN_TILES.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 
@@ -97,6 +98,69 @@ def _gather_pad_static_fp8_kernel(
     )
 
 
+@triton.jit
+def _gather_quant_columns(
+    out_ptr,
+    x_ptr,
+    scale,
+    src,
+    row,
+    cols,
+    width,
+    stride_x,
+    stride_out,
+    BASE: tl.constexpr,
+    TILE_N: tl.constexpr,
+):
+    offs = BASE + tl.arange(0, TILE_N)
+    x = tl.load(x_ptr + src * stride_x + offs, mask=offs < cols, other=0.0)
+    q = (x * (1 / scale)).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * stride_out + offs, q, mask=offs < width)
+
+
+@triton.jit
+def _gather_pad_static_fp8_columns_kernel(
+    out_ptr,
+    x_ptr,
+    gather_idx_ptr,
+    scale_ptr,
+    topk,
+    rows,
+    cols,
+    width,
+    stride_x,
+    stride_out,
+    BLOCK_N: tl.constexpr,
+):
+    # Same sorted rows and sentinel clamp as the generic gather kernel. The
+    # primary width 2944 needs only 3072 padded values instead of 4096.
+    tl.static_assert(BLOCK_N == 4096)
+    row = tl.program_id(0).to(tl.int64)
+    src = (tl.load(gather_idx_ptr + row).to(tl.int32) // topk).to(tl.int64)
+    src = tl.minimum(tl.maximum(src, 0), rows - 1)
+    scale = tl.load(scale_ptr)
+    _gather_quant_columns(
+        out_ptr, x_ptr, scale, src, row, cols, width, stride_x, stride_out, 0, 2048
+    )
+    _gather_quant_columns(
+        out_ptr, x_ptr, scale, src, row, cols, width, stride_x, stride_out, 2048, 1024
+    )
+
+
+def _can_gather_column_tiles(x, gather_idx, topk, width):
+    return (
+        _GATHER_COLUMN_TILES
+        and tuple(x.shape) == (168, 2880)
+        and x.dtype == torch.bfloat16
+        and x.stride(-1) == 1
+        and topk == 4
+        and width == 2944
+        and tuple(gather_idx.shape) == (672,)
+        and gather_idx.is_contiguous()
+        and gather_idx.dtype in (torch.uint16, torch.int32)
+    )
+
+
 def _gather_pad_static_fp8(
     x: torch.Tensor,
     gather_idx: torch.Tensor,
@@ -111,7 +175,12 @@ def _gather_pad_static_fp8(
         (gather_idx.shape[0], width), dtype=torch.float8_e4m3fn, device=x.device
     )
     if out.shape[0]:
-        _gather_pad_static_fp8_kernel[(out.shape[0],)](
+        kernel = (
+            _gather_pad_static_fp8_columns_kernel
+            if _can_gather_column_tiles(x, gather_idx, topk, width)
+            else _gather_pad_static_fp8_kernel
+        )
+        kernel[(out.shape[0],)](
             out,
             x,
             gather_idx,
