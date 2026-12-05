@@ -6084,6 +6084,18 @@ class AiterAttnBackend(AttentionBackend):
                     if q_descale is None:
                         q, q_descale = self._quantize_q_fp8(q)
 
+                # gfx1250 gpt-oss (SGLANG_GFX1250_ATTN_FP8_OUT, set on the layer by the model when its
+                # o_proj is FP8): write the FP8 o_proj input directly, scaled by v_descale. Decode output
+                # is a convex combination of V rows, so |out| / v_descale <= max |V fp8 code| <= 448; the
+                # kernels clamp as well. The model reads layer._fp8_out_scale as the per-row scale.
+                fp8_out = (
+                    getattr(layer, "fp8_out_for_o_proj", False)
+                    and self.kv_cache_dtype == fp8_dtype
+                    and isinstance(v_descale, torch.Tensor)
+                )
+                out_buf = (
+                    torch.empty(o.shape, dtype=fp8_dtype, device=o.device) if fp8_out else o
+                )
                 unified_attention(
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
@@ -6092,7 +6104,7 @@ class AiterAttnBackend(AttentionBackend):
                     v=v_cache.view(
                         -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
                     ),
-                    out=o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                    out=out_buf.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                     cu_seqlens_q=self.forward_metadata.qo_indptr,
                     seqused_k=forward_batch.seq_lens,
                     max_seqlen_q=self.forward_metadata.max_q_len,
@@ -6106,7 +6118,11 @@ class AiterAttnBackend(AttentionBackend):
                     k_descale=k_descale,
                     v_descale=v_descale,
                     sinks=sinks,
+                    **({"output_scale": v_descale} if fp8_out else {}),
                 )
+                if fp8_out:
+                    layer._fp8_out_scale = v_descale
+                    o = out_buf
             else:
                 self._reject_paged_decode_sliding_window(layer)
                 # Drop FP8 KV upcast: keep paged cache in native FP8 and use ``fp8_e4m3`` for
