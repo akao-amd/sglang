@@ -62,6 +62,22 @@ _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
+_ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
+
+
+def _zero_pad_shape_ok(intermediate_size: int, num_tokens: int) -> bool:
+    """Batch/partition scope of the zero-padding declarations: c168 TP2 (the
+    measured B8/B11zk point), or with SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL any
+    decode batch <= 168 at TP2 (1440) or TP1 (2880). The declaration is about
+    the loader's zero weights, so it holds at any batch; aiter decides whether
+    a kernel uses it."""
+    if intermediate_size == 1440 and num_tokens == 168:
+        return True
+    return (
+        _ZERO_PAD_GENERAL
+        and intermediate_size in (1440, 2880)
+        and 0 < num_tokens <= 168
+    )
 
 
 @triton.jit
@@ -470,8 +486,7 @@ def aiter_w4a8_gfx1250_forward(
     fc1_padding = {}
     if (
         _ZERO_PAD_FC1
-        and intermediate_size == 1440
-        and hidden_states.shape[0] == 168
+        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
         and topk == 4
         and preshuffled
         and backend in (None, "gluon")
@@ -509,8 +524,7 @@ def aiter_w4a8_gfx1250_forward(
     fc2_padding = {}
     if (
         _ZERO_PAD_FC2_K
-        and intermediate_size == 1440
-        and hidden_states.shape[0] == 168
+        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
         and topk == 4
         and preshuffled
         and backend in (None, "gluon")
