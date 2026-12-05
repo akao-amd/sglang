@@ -168,9 +168,10 @@ class _AttnOutStats:
 
     def update(self, attn_output: torch.Tensor, attn) -> None:
         if self.buf is None:
-            self.buf = torch.zeros(8, dtype=torch.float64, device=attn_output.device)
+            self.buf = torch.zeros(9, dtype=torch.float64, device=attn_output.device)
         a = attn_output.float()
         if attn_output.dtype == torch.float8_e4m3fn:
+            self.buf[8] += (a.abs() >= 448.0).sum().double()  # FP8 codes at the clamp
             a = a * attn._fp8_out_scale.float()
             ref = getattr(attn, "_fp8_check_ref", None)
             if ref is not None:
@@ -198,16 +199,22 @@ class _AttnOutStats:
         import time
 
         os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, f"attn_out_stats_{os.getpid()}.json")
+        try:
+            from sglang.srt.distributed import get_tensor_model_parallel_rank
+
+            rank = f"tp{get_tensor_model_parallel_rank()}_"
+        except Exception:  # noqa: BLE001
+            rank = ""
+        path = os.path.join(out_dir, f"attn_out_stats_{rank}{os.getpid()}.json")
         while True:
             time.sleep(20)
             try:
                 rows = {}
                 for lid, st in sorted(cls._layers.items()):
                     if st.buf is not None:
-                        amax, lt6, lt9, n, calls, se8, sept, sref = st.buf.tolist()
+                        amax, lt6, lt9, n, calls, se8, sept, sref, clipped = st.buf.tolist()
                         rows[lid] = dict(amax=amax, frac_lt_2m6=lt6 / max(n, 1), frac_lt_2m9=lt9 / max(n, 1),
-                                         elems=n, calls=calls)
+                                         elems=n, calls=calls, frac_clipped=clipped / max(n, 1))
                         if sref > 0:
                             rows[lid].update(rms_fp8_vs_bf16=(se8 / sref) ** 0.5,
                                              rms_per_token_vs_bf16=(sept / sref) ** 0.5)
