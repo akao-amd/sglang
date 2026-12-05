@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import torch
 
+from ow_bench.b8_audit import audit_flags
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -29,7 +31,7 @@ def main():
     routing_mod, original, quant = front._import_aiter_w4a8()
     kernel = mod._moe_gemm_a8w4_decode_gluon
     stages = []
-    state = dict(expected=False, launches=0, enabled_launches=0)
+    state = dict(expected=False, launches=0, enabled_launches=0, observed_features=[])
 
     class KernelAudit:
         def __getitem__(self, grid):
@@ -37,6 +39,9 @@ def main():
 
             def checked(*pos, **kwargs):
                 bound = dict(zip(kernel.arg_names, pos)) | kwargs
+                features = audit_flags(bound)
+                if features not in state["observed_features"]:
+                    state["observed_features"].append(features)
                 if bound["APPLY_SWIGLU"]:
                     assert bound["ZERO_PAD_N"] == state["expected"]
                     assert bound["N"] == 3072 and bound["K"] == 2944
@@ -64,6 +69,8 @@ def main():
 
     def exact(actual, expected):
         assert actual.shape == expected.shape and actual.dtype == expected.dtype
+        assert bool(torch.isfinite(actual.float()).all())
+        assert bool(torch.isfinite(expected.float()).all())
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
     def weights(seed):
@@ -122,7 +129,11 @@ def main():
     records = []
     with patch.object(mod, "_32K_MOE_UP_ROW_TILES", True), patch.object(
         mod, "_moe_gemm_a8w4_decode_gluon", KernelAudit()
-    ), patch.object(front, "_import_aiter_w4a8", lambda: (routing_mod, collect, quant)):
+    ), patch.object(mod, "_GPT_OSS_SPARSE_FC1_WMMA", True), patch.object(
+        mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", True
+    ), patch.object(
+        front, "_import_aiter_w4a8", lambda: (routing_mod, collect, quant)
+    ):
         for seed in (51, 52):
             prepared, gemm_kwargs = weights(seed)
             gen = torch.Generator(device="cuda").manual_seed(13000 + seed)
