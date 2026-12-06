@@ -60,6 +60,7 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_TOPK_FP8_GATHER = envs.SGLANG_GFX1250_W4A8_TOPK_FP8_GATHER.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 _ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
@@ -93,6 +94,7 @@ def _gather_pad_static_fp8_kernel(
     stride_x,
     stride_out,
     BLOCK_N: tl.constexpr,
+    COPY_FP8: tl.constexpr = False,
 ):
     # Row r of the output is input row gather_idx[r] // topk times 1 / scale, as
     # downcast_to_static_fp8 computes it, and zeros from cols to the padded width.
@@ -104,8 +106,12 @@ def _gather_pad_static_fp8_kernel(
     src = tl.minimum(tl.maximum(src, 0), rows - 1)
     offs = tl.arange(0, BLOCK_N)
     x = tl.load(x_ptr + src * stride_x + offs, mask=offs < cols, other=0.0)
-    scale = tl.load(scale_ptr)
-    q = x * (1 / scale)
+    if COPY_FP8:
+        tl.static_assert(x_ptr.dtype.element_ty == tl.float8e4nv)
+        q = x
+    else:
+        scale = tl.load(scale_ptr)
+        q = x * (1 / scale)
     tl.store(
         out_ptr + r * stride_out + offs,
         q.to(out_ptr.dtype.element_ty),
@@ -119,10 +125,15 @@ def _gather_pad_static_fp8(
     topk: int,
     scale: torch.Tensor,
     width: int,
+    *,
+    prequantized: bool = False,
 ) -> torch.Tensor:
     """fp8 rows x[gather_idx // topk] zero-padded to width, in one kernel: the same values as
-    downcast_to_static_fp8(pad(x, width)[gather_idx // topk], scale)."""
+    downcast_to_static_fp8(pad(x, width)[gather_idx // topk], scale).
+    With prequantized=True, copy FP8 bytes and keep zero padding."""
     assert x.stride(-1) == 1 and scale.numel() == 1
+    if prequantized:
+        assert x.dtype == torch.float8_e4m3fn
     out = torch.empty(
         (gather_idx.shape[0], width), dtype=torch.float8_e4m3fn, device=x.device
     )
@@ -139,6 +150,7 @@ def _gather_pad_static_fp8(
             x.stride(0),
             out.stride(0),
             BLOCK_N=triton.next_power_of_2(width),
+            **({"COPY_FP8": True} if prequantized else {}),
         )
     return out
 
@@ -342,6 +354,56 @@ def prepare_w4a8_gfx1250_weights(
     )
 
 
+def _topk_fp8_gather_ok(
+    routing_mod,
+    hidden_states,
+    router_logits,
+    topk,
+    a13_scale,
+    a2_scale,
+    backend,
+    preshuffled,
+    swizzle_mx_scale,
+    pad_hidden_to,
+    intermediate_size,
+    expert_map,
+    dispatched,
+    renormalize,
+    fused_gather_quant,
+):
+    """Select the flat TP2 source-quantization and FP8-copy contract."""
+    return bool(
+        _TOPK_FP8_GATHER
+        and fused_gather_quant
+        and renormalize
+        and hidden_states.shape == (168, 2880)
+        and hidden_states.is_contiguous()
+        and hidden_states.dtype == torch.bfloat16
+        and router_logits is not None
+        and router_logits.shape == (168, 128)
+        and router_logits.dtype in (torch.float32, torch.bfloat16)
+        and router_logits.stride(-1) == 1
+        and router_logits.stride(0) in (128, 256)
+        and hidden_states.device
+        == router_logits.device
+        == a13_scale.device
+        == a2_scale.device
+        and topk == 4
+        and intermediate_size == 1440
+        and pad_hidden_to == 2944
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and a13_scale.numel() == a2_scale.numel() == 1
+        and a13_scale.dtype == a2_scale.dtype == torch.float32
+        and expert_map is None
+        and dispatched is None
+        and getattr(routing_mod, "_GPT_OSS_FUSED_ROUTING", False)
+        and not getattr(routing_mod, "_USE_HERD", False)
+        and routing_mod.get_arch() == "gfx1250"
+    )
+
+
 def aiter_w4a8_gfx1250_forward(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -410,6 +472,30 @@ def aiter_w4a8_gfx1250_forward(
             hidden_states, (0, pad_hidden_to - hidden_states.shape[-1])
         )
 
+    topk_fp8_gather = _topk_fp8_gather_ok(
+        routing_mod,
+        hidden_states,
+        router_logits,
+        topk,
+        a13_scale,
+        a2_scale,
+        backend,
+        preshuffled,
+        swizzle_mx_scale,
+        pad_hidden_to,
+        intermediate_size,
+        expert_map,
+        dispatched,
+        renormalize,
+        fused_gather_quant,
+    )
+    if topk_fp8_gather:
+        source_fp8 = torch.empty(
+            (hidden_states.shape[0], width),
+            dtype=torch.float8_e4m3fn,
+            device=hidden_states.device,
+        )
+
     if dispatched is not None:
         if expert_map is None:
             raise ValueError("dispatched rows need the EP expert_map")
@@ -445,12 +531,24 @@ def aiter_w4a8_gfx1250_forward(
         # corresponds to applying softmax to the top-k selection inside the
         # kernel (sm_first=False).
         routing_data, gather_idx, scatter_idx = routing_mod.routing(
-            router_logits, topk, sm_first=not renormalize
+            router_logits,
+            topk,
+            sm_first=not renormalize,
+            **(
+                {"source_quant": (hidden_states, a13_scale, source_fp8)}
+                if topk_fp8_gather
+                else {}
+            ),
         )
         gate_valid = None
     gammas = routing_data.gate_scal
 
-    if fused_gather_quant:
+    if topk_fp8_gather:
+        x_fp8 = _gather_pad_static_fp8(
+            source_fp8, gather_idx, topk, a13_scale, width, prequantized=True
+        )
+        gemm1_gather = None
+    elif fused_gather_quant:
         x_fp8 = _gather_pad_static_fp8(
             hidden_states, gather_idx, topk, a13_scale, width
         )
