@@ -43,7 +43,9 @@ def compare(actual, expected):
 
 def poison(tensors):
     for tensor in tensors:
-        tensor.view(torch.uint8).fill_(0xA5)
+        temporary = torch.empty_like(tensor, memory_format=torch.contiguous_format)
+        temporary.view(torch.uint8).fill_(0xA5)
+        tensor.copy_(temporary)
 
 
 def main():
