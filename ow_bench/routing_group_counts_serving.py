@@ -80,6 +80,7 @@ def router_dtype_witness():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--bitmap-counts", action="store_true")
     args = parser.parse_args()
     assert not args.output.exists(), "Preserve prior evidence"
     from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -145,7 +146,11 @@ def main():
                     )
                     mode = group if enabled else 0
                     ra = RoutingGroupCountsAudit(
-                        top_kernel, stock_sort_kernel, grouped_sort_kernel, mode
+                        top_kernel,
+                        stock_sort_kernel,
+                        grouped_sort_kernel,
+                        mode,
+                        bitmap=args.bitmap_counts,
                     )
                     ga = MoEAudit(gemm_kernel)
 
@@ -206,6 +211,11 @@ def main():
 
                     with ExitStack() as stack:
                         stack.enter_context(
+                            patch.object(
+                                top, "_BITMAP_GROUP_COUNTS", args.bitmap_counts
+                            )
+                        )
+                        stack.enter_context(
                             patch.object(front, "_ROUTING_GROUP_COUNTS", mode)
                         )
                         for obj, name, value in (
@@ -253,6 +263,7 @@ def main():
                             gemm=ga.summary(),
                             preprocess_calls=len(preprocess),
                             group_rows=mode,
+                            bitmap_group_counts=bool(mode) and args.bitmap_counts,
                             reference_group=group,
                             count_shape=list(sources[0].shape),
                             reference_fused_gather_quant=True,
@@ -303,6 +314,7 @@ def main():
                         pattern=pattern,
                         rowstride=stride,
                         group_rows=group,
+                        bitmap_group_counts=args.bitmap_counts,
                         status="pass",
                         exact_stages=17,
                         topk_counts_routing_fp8_fc1_raw_fc2_final_bitwise_exact=True,
@@ -318,6 +330,7 @@ def main():
         brief="v1 + Amendment1",
         status="pass",
         cases=records,
+        bitmap_group_counts=args.bitmap_counts,
         witnesses=witnesses,
         router_dtype_witness=dtype_witness,
         source="Actual B12 loader/Quark/frontend with exact 17-stage count/routing/MoE comparisons and live poisoned graph replay",
