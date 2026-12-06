@@ -184,6 +184,14 @@ from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
 
+# BRIEF v1 + Amendment1: diagnostic topic only; do not integrate this hook.
+if os.environ.get("SGLANG_GFX1250_ZERO_PROBABILITY_PROBE_OUT"):
+    from sglang.srt.layers.attention.aiter_zero_probability_probe import (
+        record_full_zero_probability,
+    )
+else:
+    record_full_zero_probability = None
+
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
@@ -6132,6 +6140,14 @@ class AiterAttnBackend(AttentionBackend):
                     **ua_kwargs,
                     **({"output_scale": out_scale} if fp8_out else {}),
                 )
+                if record_full_zero_probability is not None:
+                    record_full_zero_probability(
+                        self,
+                        layer,
+                        forward_batch,
+                        ua_kwargs,
+                        out_buf.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                    )
                 if fp8_out and envs.SGLANG_GFX1250_ATTN_FP8_OUT_CHECK.get():
                     # Numerics check run only: also produce today's bf16 output into o, for the model's
                     # per-layer RMS comparison (SGLANG_GFX1250_ATTN_OUT_STATS).
