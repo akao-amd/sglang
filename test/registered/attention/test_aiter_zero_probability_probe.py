@@ -43,7 +43,7 @@ def cpu_data():
     ends = starts + np.minimum(
         63, lengths[:, None] - np.arange(columns)[None, :] * 64 - 1
     )
-    stats = np.zeros((168, 2, 2, 7), dtype=np.int32)
+    stats = np.zeros((168, 2, 2, 15), dtype=np.int32)
     for row, length in enumerate(lengths.tolist()):
         pages, span = (length + 63) // 64, (length + 127) // 128
         for segment in range(2):
@@ -51,7 +51,8 @@ def cpu_data():
             full = min(end, length // 64) - begin
             tail = end - begin - full
             live = (min(end * 64, length) - begin * 64) * 16
-            stats[row, :, segment] = (full, tail, 0, 0, 0, 0, live)
+            stats[row, :, segment, :7] = (full, tail, 0, 0, 0, 0, live)
+            stats[row, :, segment, 10] = full - 1
     return lengths, requests, table, starts, ends, stats
 
 

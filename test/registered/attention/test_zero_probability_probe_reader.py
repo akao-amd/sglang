@@ -21,9 +21,10 @@ spec.loader.exec_module(reader)
 
 def payload():
     lengths = np.full(168, 32768, dtype=np.int64)
-    stats = np.zeros((168, 2, 2, 7), dtype=np.int32)
+    stats = np.zeros((168, 2, 2, 15), dtype=np.int32)
     stats[..., 0] = 256
     stats[..., 6] = 256 * 64 * 16
+    stats[..., 10] = 255
     layers = list(range(1, 36, 2))
     identity = dict(
         sglang_pin="a" * 40,
@@ -40,6 +41,9 @@ def payload():
         diagnostic_only=True,
         nomination_allowed=False,
         integration_allowed=False,
+        counter_schema=reader.probe.COUNTER_SCHEMA,
+        finite_V_certificate_assumed_for_predictor_count=True,
+        actual_V_skips_performed=False,
         origin="benchmark_random_id_kv",
         stage="decode_after_stock_attention",
         capturing=False,
@@ -99,8 +103,8 @@ def payload():
             aiter_pin=reader.probe.AITER_PIN,
             triton_version="3.9.0",
             torch_version="fake-receipt",
-            aiter_wrapper_sha256="a53659613110e6d6c889aea041911496e8d12ff376e463ce7358d9cbe9ee783b",
-            aiter_kernel_sha256="f154b406a1fbb14eaa5b20348b147a7ed67b8f2103e019a8e2d29fc7f6072521",
+            aiter_wrapper_sha256="d917f5eef8e0bf1643139e70544f013e4a83d95fefe2c64b67c1959dd00ef0a5",
+            aiter_kernel_sha256="b5470cf259f1d87fd6e1efe074eeb311f28c03b77df2287bc129c0e0db555c45",
         ),
         epoch_s=1000.0,
         **identity,
@@ -231,10 +235,11 @@ def collection(tmp_path):
                 )
                 if sample:
                     lengths = np.full(168, 32832, dtype=np.int64)
-                    stats = np.zeros((168, 2, 2, 7), dtype=np.int32)
+                    stats = np.zeros((168, 2, 2, 15), dtype=np.int32)
                     stats[:, :, 0, 0] = 257
                     stats[:, :, 1, 0] = 256
                     stats[..., 6] = stats[..., 0] * 1024
+                    stats[..., 10] = stats[..., 0] - 1
                     current.update(
                         lengths=lengths.tolist(),
                         stats=stats.tolist(),
@@ -251,6 +256,9 @@ def collection(tmp_path):
                 "diagnostic_only",
                 "nomination_allowed",
                 "integration_allowed",
+                "counter_schema",
+                "finite_V_certificate_assumed_for_predictor_count",
+                "actual_V_skips_performed",
                 "origin",
                 "full_layer_ids",
                 "sglang_pin",

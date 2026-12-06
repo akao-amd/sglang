@@ -43,6 +43,12 @@ def common(row, *, sglang_pin, probe_sha256, backend_sha256, config_sha256):
     require(
         row["origin"] == "benchmark_random_id_kv", "Not served benchmark random-ID KV"
     )
+    require(row["counter_schema"] == probe.COUNTER_SCHEMA, "Wrong counter schema")
+    require(
+        row["finite_V_certificate_assumed_for_predictor_count"] is True
+        and row["actual_V_skips_performed"] is False,
+        "Wrong conditional predictor contract",
+    )
     require(
         row["sglang_pin"] == sglang_pin
         and row["probe_sha256"] == probe_sha256
@@ -58,12 +64,12 @@ def common(row, *, sglang_pin, probe_sha256, backend_sha256, config_sha256):
     )
     require(
         runtime["aiter_wrapper_sha256"]
-        == "a53659613110e6d6c889aea041911496e8d12ff376e463ce7358d9cbe9ee783b",
+        == "d917f5eef8e0bf1643139e70544f013e4a83d95fefe2c64b67c1959dd00ef0a5",
         "Wrong diagnostic wrapper",
     )
     require(
         runtime["aiter_kernel_sha256"]
-        == "f154b406a1fbb14eaa5b20348b147a7ed67b8f2103e019a8e2d29fc7f6072521",
+        == "b5470cf259f1d87fd6e1efe074eeb311f28c03b77df2287bc129c0e0db555c45",
         "Wrong diagnostic producer",
     )
 
@@ -154,7 +160,7 @@ def validate_sample(row, expected_layers, **identity):
         "used_page_table_sha256",
     ):
         sha(mapping[key])
-    raw = integer_array(row["stats"], (168, 2, 2, 7))
+    raw = integer_array(row["stats"], (168, 2, 2, len(probe.FIELDS)))
     require(np.all((raw >= 0) & (raw <= 2**31 - 1)), "Invalid int32 stats")
     stats = raw.astype(np.int32)
     require(
@@ -221,6 +227,7 @@ def validate(root, **identity):
     inputs = {}
     runtime = None
     aggregate = {name: 0 for name in probe.FIELDS}
+    segment_aggregate = [{name: 0 for name in probe.FIELDS} for _ in range(2)]
     for rank in (0, 1):
         config_path = root / f"probability_config_tp{rank}.json"
         config = config_path.read_bytes()
@@ -257,6 +264,12 @@ def validate(root, **identity):
             )
             for name, value in totals.items():
                 aggregate[name] += value
+            segment_totals = np.asarray(row["stats"], dtype=np.int32).sum(
+                axis=(0, 1), dtype=np.int64
+            )
+            for segment in range(2):
+                for name, value in zip(probe.FIELDS, segment_totals[segment]):
+                    segment_aggregate[segment][name] += int(value)
         require(
             keys == {(layer, sample) for layer in layers for sample in (0, 1)},
             "Missing layer/sample",
@@ -278,6 +291,17 @@ def validate(root, **identity):
                 and left["request_ids"] == right["request_ids"],
                 "TP ranks sampled different logical requests",
             )
+    for sample in (0, 1):
+        anchor = records[0, layers[0], sample]
+        require(
+            all(
+                records[rank, layer, sample]["lengths"] == anchor["lengths"]
+                and records[rank, layer, sample]["request_ids"] == anchor["request_ids"]
+                for rank in (0, 1)
+                for layer in layers
+            ),
+            "Layers sampled different logical decode passes",
+        )
     pages = aggregate["full_pages"] + aggregate["tail_pages"]
     require(pages > 0, "Empty byte denominator")
     return dict(
@@ -301,8 +325,52 @@ def validate(root, **identity):
         eligible_V_requested_bytes=aggregate["zero_pair_pages"] * 8192,
         stock_KV_requested_bytes=pages * 16384,
         V_byte_upper_bound_pct=50 * aggregate["zero_pair_pages"] / pages,
+        conditional_predictor_V_requested_bytes=aggregate["predictor_skipped_v_pages"]
+        * 8192,
+        conditional_predictor_V_requested_pct=50
+        * aggregate["predictor_skipped_v_pages"]
+        / pages,
+        segments=[
+            segment_summary(segment, counts)
+            for segment, counts in enumerate(segment_aggregate)
+        ],
+        counter_schema=probe.COUNTER_SCHEMA,
+        finite_V_certificate_assumed_for_predictor_count=True,
+        actual_V_skips_performed=False,
         input_sha256=inputs,
-        qualification="Observed benchmark random-ID P8 frequency only. K and FP32 L remain mandatory; V omission requires fresh NaN-V lifecycle, separate native/served numerics and paired gross-J proof. Diagnostic kwarg must not enter integration.",
+        qualification="Observed benchmark random-ID P8 frequency and ordered full-page counts. Predictor V bytes assume valid finite-V certificates and describe requested bytes, not actual omissions or HBM transfers. K and FP32 L remain mandatory. Production finite-V ownership, native/served numerics and paired gross-J proof are still required; diagnostic kwarg must not enter integration.",
+    )
+
+
+def segment_summary(segment, counts):
+    """Report predictor and ceiling V bytes for one ordered segment domain."""
+    pages = counts["full_pages"] + counts["tail_pages"]
+    require(segment in (0, 1) and pages > 0, "Invalid segment byte denominator")
+    zero, runs = counts["zero_pair_pages"], counts["zero_runs"]
+    skipped = counts["predictor_skipped_v_pages"]
+    require(
+        zero
+        == counts["zero_to_zero"] + counts["nonzero_to_zero"] + counts["first_zero"],
+        "Segment zero-page identity mismatch",
+    )
+    require(
+        skipped == zero - runs + (counts["first_zero"] if segment == 0 else 0),
+        "Segment predictor identity mismatch",
+    )
+    require((zero == 0) == (runs == 0), "Invalid zero-run denominator")
+    require(0 <= skipped <= zero, "Predictor exceeds V ceiling")
+    return dict(
+        segment=segment,
+        predictor_start_mode="demand" if segment == 0 else "eager",
+        totals=counts,
+        mean_zero_run_pages=zero / runs if runs else 0.0,
+        ceiling_V_requested_bytes=zero * 8192,
+        conditional_predictor_V_requested_bytes=skipped * 8192,
+        predictor_missed_ceiling_V_requested_bytes=(zero - skipped) * 8192,
+        stock_KV_requested_bytes=pages * 16384,
+        ceiling_V_requested_pct=50 * zero / pages,
+        conditional_predictor_V_requested_pct=50 * skipped / pages,
+        predictor_fraction_of_ceiling=skipped / zero if zero else 0.0,
     )
 
 

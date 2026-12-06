@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 
-AITER_PIN = "5a612c906be66e5720f290f8dfbc6d9f8ad084a6"
+AITER_PIN = "69a136e56708c68d937f0bf272dd0d250798bf87"
 BASE_AITER = "40c2bdd475e5b0b726394e65e3e1bc460606396e"
 BASE_SGLANG = "a1deb9eead71624009248f5640fd07f49233d3ca"
 MIN_CONTEXT = 24000
@@ -25,6 +25,7 @@ SAMPLE_GAP = 64
 SLOTS = 168
 SPLIT = 2
 SENTINEL = -777
+COUNTER_SCHEMA = "ordered_full_pages_v1"
 FIELDS = (
     "full_pages",
     "tail_pages",
@@ -33,6 +34,14 @@ FIELDS = (
     "zero_second_head_pages",
     "zero_elements",
     "live_elements",
+    "zero_to_zero",
+    "zero_to_nonzero",
+    "nonzero_to_zero",
+    "nonzero_to_nonzero",
+    "first_zero",
+    "last_zero",
+    "zero_runs",
+    "predictor_skipped_v_pages",
 )
 _PROBE = None
 
@@ -105,7 +114,7 @@ def validate_mapping(lengths, table, starts, ends):
 def validate_stats(stats, lengths):
     """Independently derive every segment's liveness, page and element totals."""
     values, lengths = np.asarray(stats), np.asarray(lengths)
-    assert values.dtype == np.int32 and values.shape == (SLOTS, 2, SPLIT, 7)
+    assert values.dtype == np.int32 and values.shape == (SLOTS, 2, SPLIT, len(FIELDS))
     assert lengths.dtype in (np.int32, np.int64) and lengths.shape == (SLOTS,)
     assert np.all((lengths >= MIN_CONTEXT) & (lengths <= 1048576))
     for row, length in enumerate(lengths.tolist()):
@@ -130,6 +139,18 @@ def validate_stats(stats, lengths):
                 assert zero <= min(first, second) and max(first, second) <= full
                 assert zero >= first + second - full
                 assert zero * 1024 <= int(count[5]) <= live
+                zz, zn, nz, nn, start_zero, end_zero, runs, avoided = map(
+                    int, count[7:]
+                )
+                assert start_zero in (0, 1) and end_zero in (0, 1)
+                assert zz + zn + nz + nn == full - 1
+                assert zero == start_zero + nz + zz
+                assert full - zero == 1 - start_zero + zn + nn
+                assert runs == start_zero + nz == end_zero + zn
+                assert avoided == zz + (start_zero if segment == 0 else 0)
+                assert avoided == zero - runs + (start_zero if segment == 0 else 0)
+                assert max(0, 2 * zero - full - (segment != 0)) <= avoided
+                assert avoided <= (zero if segment == 0 else max(0, zero - 1))
     totals = values.sum(axis=(0, 1, 2), dtype=np.int64)
     assert int(totals[6]) == int(lengths.astype(np.int64).sum()) * 32
     return dict(zip(FIELDS, map(int, totals)))
@@ -294,9 +315,12 @@ class ZeroProbabilityProbe:
         assert stock[0].shape == (SLOTS, 32, SPLIT, 64)
         assert stock[1].shape == stock[2].shape == (SLOTS, 32, SPLIT)
         storage = torch.full(
-            (SLOTS * 2 * SPLIT * 7 + 128,), SENTINEL, dtype=torch.int32, device=q.device
+            (SLOTS * 2 * SPLIT * len(FIELDS) + 128,),
+            SENTINEL,
+            dtype=torch.int32,
+            device=q.device,
         )
-        stats = storage[64:-64].reshape(SLOTS, 2, SPLIT, 7)
+        stats = storage[64:-64].reshape(SLOTS, 2, SPLIT, len(FIELDS))
         probe = ua.unified_attention(
             out=scratch_out, **kwargs, skip_reduce=True, probability_stats=stats
         )
@@ -344,6 +368,9 @@ class ZeroProbabilityProbe:
             diagnostic_only=True,
             nomination_allowed=False,
             integration_allowed=False,
+            counter_schema=COUNTER_SCHEMA,
+            finite_V_certificate_assumed_for_predictor_count=True,
+            actual_V_skips_performed=False,
             origin=self.origin,
             stage="decode_after_stock_attention",
             capturing=False,
@@ -412,6 +439,9 @@ class ZeroProbabilityProbe:
                 diagnostic_only=True,
                 nomination_allowed=False,
                 integration_allowed=False,
+                counter_schema=COUNTER_SCHEMA,
+                finite_V_certificate_assumed_for_predictor_count=True,
+                actual_V_skips_performed=False,
                 origin=self.origin,
                 config_sha256=self.config_sha256,
                 probe_sha256=self.source_sha256,
