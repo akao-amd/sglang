@@ -215,7 +215,10 @@ def check_native(root, case, entries, version):
         assert metadata["name"] == entry["name"] and metadata["arch"] == "gfx1250"
         assert metadata["backend_name"] == "hip" and metadata["warp_size"] == 32
         assert metadata["num_warps"] == (4 if case.tiled else 1)
-        assert metadata["num_ctas"] == metadata["num_stages"] == 1
+        assert metadata["num_ctas"] == 1
+        # The native launcher uses the installed backend's default: box 3.9
+        # selects two stages; the explicit local 3.8 compile fixture uses one.
+        assert metadata["num_stages"] == (2 if version == "3.9.0" else 1)
         assert metadata["triton_version"] == version
         assembly, llir = payloads["amdgcn"].decode(), payloads["llir"].decode()
         assert "gfx1250" in assembly and "define" in llir
@@ -252,25 +255,64 @@ def check_native(root, case, entries, version):
         atomic = [line for line in llir.splitlines() if "atomicrmw " in line]
         if arm == "ordered":
             count = 1 if case.tiled else 2
-            assert len(atomic) == 2 * count
-            assert (
-                sum(
-                    'syncscope("agent")' in line
-                    and "atomicrmw and " in line
-                    and " acquire," in line
-                    for line in atomic
+            if case.tiled and version == "3.9.0":
+                # Box 3.9 lowers tiled accesses to buffer intrinsics with
+                # separate agent fences, rather than LLVM atomicrmw.
+                assert not atomic
+                calls = re.findall(
+                    r"^.*call i64 @llvm\.amdgcn\.raw\.ptr\.buffer\.atomic\.(and|or)\.i64\(.*$",
+                    llir,
+                    re.M,
                 )
-                == count
-            )
-            assert (
-                sum(
-                    'syncscope("agent")' in line
-                    and "atomicrmw or " in line
-                    and " release," in line
-                    for line in atomic
+                assert calls == ["and", "or"]
+                fences = re.findall(
+                    r'^.*fence syncscope\("agent"\) (acquire|release),.*$',
+                    llir,
+                    re.M,
                 )
-                == count
-            )
+                assert fences == ["acquire", "release"]
+                assert (
+                    llir.index("call i64 @llvm.amdgcn.raw.ptr.buffer.atomic.and.i64(")
+                    < llir.index('fence syncscope("agent") acquire,')
+                    < llir.index('fence syncscope("agent") release,')
+                    < llir.index("call i64 @llvm.amdgcn.raw.ptr.buffer.atomic.or.i64(")
+                )
+                ttgir = payloads["ttgir"].decode()
+                operations = re.findall(
+                    r"^.*amdg\.buffer_atomic_rmw (and, acquire|or, release), gpu,.*%certificate_words_ptr.*$",
+                    ttgir,
+                    re.M,
+                )
+                assert operations == ["and, acquire", "or, release"]
+                store = re.search(
+                    r"^.*amdg\.buffer_store .*%value_cache_ptr.*$", ttgir, re.M
+                )
+                assert store is not None
+                assert (
+                    ttgir.index("amdg.buffer_atomic_rmw and, acquire, gpu,")
+                    < store.start()
+                    < ttgir.index("amdg.buffer_atomic_rmw or, release, gpu,")
+                )
+            else:
+                assert len(atomic) == 2 * count
+                assert (
+                    sum(
+                        'syncscope("agent")' in line
+                        and "atomicrmw and " in line
+                        and " acquire," in line
+                        for line in atomic
+                    )
+                    == count
+                )
+                assert (
+                    sum(
+                        'syncscope("agent")' in line
+                        and "atomicrmw or " in line
+                        and " release," in line
+                        for line in atomic
+                    )
+                    == count
+                )
             assert sum(op.endswith("and_b64") for op in ops) == count
             assert sum(op.endswith("or_b64") for op in ops) == count
             assert len(ops) == 2 * count
