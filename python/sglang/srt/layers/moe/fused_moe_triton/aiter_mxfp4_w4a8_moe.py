@@ -60,6 +60,9 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_ROUTING_GROUP_COUNTS = envs.SGLANG_GFX1250_W4A8_ROUTING_GROUP_COUNTS.get()
+if _ROUTING_GROUP_COUNTS not in (0, 8, 32):
+    raise ValueError("SGLANG_GFX1250_W4A8_ROUTING_GROUP_COUNTS expects 0, 8 or 32")
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 _ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
@@ -342,6 +345,58 @@ def prepare_w4a8_gfx1250_weights(
     )
 
 
+def _routing_group_counts_rows(
+    routing_mod,
+    hidden_states,
+    router_logits,
+    topk,
+    a13_scale,
+    a2_scale,
+    backend,
+    preshuffled,
+    swizzle_mx_scale,
+    pad_hidden_to,
+    intermediate_size,
+    expert_map,
+    dispatched,
+    renormalize,
+    fused_gather_quant,
+):
+    """Select primary flat TP2 routing, retaining ordinary gathered FP8 inputs."""
+    if (
+        _ROUTING_GROUP_COUNTS in (8, 32)
+        and fused_gather_quant
+        and renormalize
+        and hidden_states.shape == (168, 2880)
+        and hidden_states.is_contiguous()
+        and hidden_states.dtype == torch.bfloat16
+        and router_logits is not None
+        and router_logits.shape == (168, 128)
+        and router_logits.dtype in (torch.float32, torch.bfloat16)
+        and router_logits.stride(-1) == 1
+        and router_logits.stride(0) in (128, 256)
+        and hidden_states.device
+        == router_logits.device
+        == a13_scale.device
+        == a2_scale.device
+        and topk == 4
+        and intermediate_size == 1440
+        and pad_hidden_to == 2944
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and a13_scale.numel() == a2_scale.numel() == 1
+        and a13_scale.dtype == a2_scale.dtype == torch.float32
+        and expert_map is None
+        and dispatched is None
+        and getattr(routing_mod, "_GPT_OSS_FUSED_ROUTING", False)
+        and not getattr(routing_mod, "_USE_HERD", False)
+        and routing_mod.get_arch() == "gfx1250"
+    ):
+        return _ROUTING_GROUP_COUNTS
+    return 0
+
+
 def aiter_w4a8_gfx1250_forward(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -444,8 +499,28 @@ def aiter_w4a8_gfx1250_forward(
         # aiter routing on the raw router logits. renormalize=True (GPT-OSS)
         # corresponds to applying softmax to the top-k selection inside the
         # kernel (sm_first=False).
+        group_rows = _routing_group_counts_rows(
+            routing_mod,
+            hidden_states,
+            router_logits,
+            topk,
+            a13_scale,
+            a2_scale,
+            backend,
+            preshuffled,
+            swizzle_mx_scale,
+            pad_hidden_to,
+            intermediate_size,
+            expert_map,
+            dispatched,
+            renormalize,
+            fused_gather_quant,
+        )
         routing_data, gather_idx, scatter_idx = routing_mod.routing(
-            router_logits, topk, sm_first=not renormalize
+            router_logits,
+            topk,
+            sm_first=not renormalize,
+            **({"group_count_rows": group_rows} if group_rows else {}),
         )
         gate_valid = None
     gammas = routing_data.gate_scal

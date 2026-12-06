@@ -1271,6 +1271,9 @@ class Envs:
     # expert-sorted rows, zero-pads them to the gluon K and downcasts them to static fp8,
     # in place of pad + index math + gather + downcast (six kernels per layer at decode).
     SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT = EnvBool(False)
+    # Primary TP2 c168 routing: 8 or 32 token rows per count-producing CTA.
+    # Default 0 retains the stock top-k and fused decode sorter.
+    SGLANG_GFX1250_W4A8_ROUTING_GROUP_COUNTS = EnvInt(0)
     # Skip the complete final zero-padding FC1 tile for the c168 TP2 Gluon
     # path. Requires original-intermediate metadata from prepared weights.
     SGLANG_GFX1250_W4A8_ZERO_PAD_FC1 = EnvBool(False)
