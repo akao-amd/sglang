@@ -1276,6 +1276,8 @@ class Envs:
     SGLANG_GFX1250_W4A8_ZERO_PAD_FC1 = EnvBool(False)
     # Skip declared zero weight columns in the primary gfx1250 FC2 TDM reads.
     SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K = EnvBool(False)
+    # Read existing MoE histograms in a bounded eager-only diagnostic.
+    SGLANG_GFX1250_MOE_ROUTING_PROBE_OUT = EnvStr("")
     # Also declare the zero padding (the two flags above) at every decode batch
     # <= 168 and at TP1 (intermediate 2880), not only c168 TP2. aiter consumes the
     # declarations only with AITER_GPT_OSS_MOE_GENERAL (ow_opus TASK_21 screen).

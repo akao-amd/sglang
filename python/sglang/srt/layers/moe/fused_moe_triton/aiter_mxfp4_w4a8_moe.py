@@ -63,6 +63,7 @@ _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 _ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
+_ROUTING_PROBE_OUT = envs.SGLANG_GFX1250_MOE_ROUTING_PROBE_OUT.get()
 
 
 def _zero_pad_shape_ok(intermediate_size: int, num_tokens: int) -> bool:
@@ -449,6 +450,33 @@ def aiter_w4a8_gfx1250_forward(
         )
         gate_valid = None
     gammas = routing_data.gate_scal
+
+    if _ROUTING_PROBE_OUT:
+        from sglang.srt.layers.moe.fused_moe_triton.routing_histogram_probe import (
+            observe,
+        )
+
+        observe(
+            _ROUTING_PROBE_OUT,
+            routing_data,
+            hidden_states,
+            router_logits,
+            w2_weight,
+            topk=topk,
+            expert_map=expert_map,
+            dispatched=dispatched,
+            preshuffled=preshuffled,
+            backend=backend,
+            swizzle_mx_scale=swizzle_mx_scale,
+            intermediate_size=intermediate_size,
+            retained_flags=(
+                _ZERO_PAD_FC1,
+                _ZERO_PAD_FC2_K,
+                _ZERO_PAD_GENERAL,
+                fused_gather_quant,
+                _KERNEL_GATHER,
+            ),
+        )
 
     if fused_gather_quant:
         x_fp8 = _gather_pad_static_fp8(
