@@ -81,7 +81,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--bitmap-counts", action="store_true")
+    parser.add_argument("--group8-reductions", action="store_true")
     args = parser.parse_args()
+    assert not args.group8_reductions or args.bitmap_counts
     assert not args.output.exists(), "Preserve prior evidence"
     from aiter.ops.triton.utils._triton.arch_info import get_arch
     from sglang.srt.layers.moe.fused_moe_triton import aiter_mxfp4_w4a8_moe as front
@@ -151,6 +153,7 @@ def main():
                         grouped_sort_kernel,
                         mode,
                         bitmap=args.bitmap_counts,
+                        reductions=args.group8_reductions,
                     )
                     ga = MoEAudit(gemm_kernel)
 
@@ -218,6 +221,11 @@ def main():
                         stack.enter_context(
                             patch.object(front, "_ROUTING_GROUP_COUNTS", mode)
                         )
+                        stack.enter_context(
+                            patch.object(
+                                top, "_GROUPED_TOP4_REDUCTIONS", args.group8_reductions
+                            )
+                        )
                         for obj, name, value in (
                             (
                                 front,
@@ -264,6 +272,7 @@ def main():
                             preprocess_calls=len(preprocess),
                             group_rows=mode,
                             bitmap_group_counts=bool(mode) and args.bitmap_counts,
+                            group8_reductions=args.group8_reductions and mode == 8,
                             reference_group=group,
                             count_shape=list(sources[0].shape),
                             reference_fused_gather_quant=True,
@@ -315,6 +324,7 @@ def main():
                         rowstride=stride,
                         group_rows=group,
                         bitmap_group_counts=args.bitmap_counts,
+                        group8_reductions=args.group8_reductions and group == 8,
                         status="pass",
                         exact_stages=17,
                         topk_counts_routing_fp8_fc1_raw_fc2_final_bitwise_exact=True,
@@ -331,6 +341,7 @@ def main():
         status="pass",
         cases=records,
         bitmap_group_counts=args.bitmap_counts,
+        group8_reductions=args.group8_reductions,
         witnesses=witnesses,
         router_dtype_witness=dtype_witness,
         source="Actual B12 loader/Quark/frontend with exact 17-stage count/routing/MoE comparisons and live poisoned graph replay",
