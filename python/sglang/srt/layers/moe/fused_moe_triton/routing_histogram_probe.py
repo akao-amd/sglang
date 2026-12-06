@@ -24,16 +24,23 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def host_context(batch):
+def host_context(batch, *, batch_size=None):
     """Require a scheduler-owned, complete primary decode batch."""
     if batch is None or not batch.forward_mode.is_decode():
+        return None
+    if getattr(batch, "spec_info", None) is not None:
+        return None
+    algorithm = getattr(batch, "spec_algorithm", None)
+    if algorithm is not None and not algorithm.is_none():
         return None
     slots = getattr(batch, "req_pool_indices_cpu", None)
     lengths = getattr(batch, "seq_lens_cpu", None)
     if slots is None or lengths is None:
         return None
     assert slots.device.type == lengths.device.type == "cpu"
-    if batch.batch_size != ROWS:
+    if batch_size is None:
+        batch_size = batch.batch_size
+    if batch_size != ROWS:
         return None
     slots, lengths = slots.tolist(), lengths.tolist()
     assert len(slots) == len(lengths) == ROWS
@@ -167,9 +174,13 @@ def observe(
 
     if capture_mode.is_capture_mode or torch.cuda.is_current_stream_capturing():
         return
-    context = host_context(get_forward().forward_batch)
+    batch = get_forward().forward_batch
+    if batch is None or not batch.forward_mode.is_decode():
+        return
+    context = getattr(batch, "moe_routing_probe_context", None)
     if context is None:
         return
+    assert batch.batch_size == context["batch_size"] == ROWS
     assert check_cuda_graph_backend("decode", "disabled")
     assert check_cuda_graph_backend("prefill", "disabled")
     assert get_parallel().tp_size == 2 and get_parallel().moe_ep_size == 1

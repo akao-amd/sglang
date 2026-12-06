@@ -563,6 +563,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     seq_lens_cpu: Optional[torch.Tensor] = None
     # Fresh only for non-speculative extend; speculative modes use device slots.
     req_pool_indices_cpu: Optional[torch.Tensor] = None
+    # Opt-in eager MoE diagnostic: scalar snapshot, never borrowed slot tensors.
+    moe_routing_probe_context: Optional[Dict[str, Any]] = None
 
     # For logprob
     top_logprobs_nums: Optional[List[int]] = None
@@ -1116,6 +1118,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             spec_info=batch.spec_info,
             ragged_verify_layout=ragged_verify_layout,
         )
+
+        if envs.SGLANG_GFX1250_MOE_ROUTING_PROBE_OUT.get():
+            from sglang.srt.layers.moe.fused_moe_triton.routing_histogram_probe import (
+                host_context,
+            )
+
+            ret.moe_routing_probe_context = host_context(
+                batch, batch_size=ret.batch_size
+            )
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,
         # and so does the plan's window. An NPU DCP target writes rank-local

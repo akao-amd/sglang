@@ -66,7 +66,7 @@ def validate(rank_rows, *, sglang_pin, aiter_pin, probe_sha256, frontend_sha256)
         )
         assert len(complete["pass_keys"]) == len(set(complete["pass_keys"])) == 20
         manifests.append(manifest)
-        rank_layers, rank_hist = {}, {}
+        rank_layers, rank_hist, pass_contexts = {}, {}, {}
         for index, row in enumerate(rows[1:-1]):
             sample, layer = divmod(index, 36)
             assert (
@@ -82,6 +82,11 @@ def validate(rank_rows, *, sglang_pin, aiter_pin, probe_sha256, frontend_sha256)
             )
             assert ctx["pass_key"] == complete["pass_keys"][sample]
             assert re.fullmatch("[0-9a-f]{64}", ctx["pass_key"])
+            if sample in pass_contexts:
+                assert (
+                    ctx == pass_contexts[sample]
+                ), "Different layer contexts within one decode pass"
+            pass_contexts[sample] = ctx
             address = row["weight_address"]
             assert type(address) is int and address > 0
             if layer in rank_layers:
