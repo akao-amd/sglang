@@ -1148,6 +1148,29 @@ class Envs:
     # is a diagnostic switch, not a supported off-ramp -- to actually stop
     # serving FP8, drop --quantization fp8.
     SGLANG_DISABLE_GFX1250_FP8_GEMM = EnvBool(False)
+    # gfx1250 GPT-OSS: quantize the BF16 qkv_proj / o_proj weights to FP8 per output channel at load and
+    # run them with per-token FP8 activations (gfx1250_dense_fp8.py). Off by default: changes numerics.
+    SGLANG_GFX1250_GPT_OSS_DENSE_FP8 = EnvBool(False)
+    # With SGLANG_GFX1250_GPT_OSS_DENSE_FP8, also o_proj. Off by default: its BF16 attention output needs a standalone
+    # per-token quant, which costs more than the FP8 GEMM saves at small decode batches.
+    SGLANG_GFX1250_GPT_OSS_DENSE_FP8_O_PROJ = EnvBool(False)
+    # gfx1250: with --enable-aiter-allreduce-fusion, run the fused all-reduce + residual add + RMSNorm as AITER's
+    # Lamport one-shot kernel wherever it takes the call (ca_comm.should_lamport_ar_rms, shapes only, so every
+    # rank picks the same route), and hand qkv_proj its per-token FP8 input from the same kernel when the
+    # attention input asks for "fp8_per_token" (SGLANG_GFX1250_GPT_OSS_DENSE_FP8). Off by default.
+    SGLANG_GFX1250_LAMPORT_AR_RMS = EnvBool(False)
+    # gfx1250 gpt-oss with SGLANG_GFX1250_GPT_OSS_DENSE_FP8_O_PROJ: decode attention writes the FP8 o_proj input itself
+    # (output_scale = v_descale: ~a convex combination of V, so within V's FP8 range up to a few % from FP8-rounded
+    # P, which the kernels clamp at +-448), replacing the standalone per-token quant before o_proj. Off by default.
+    SGLANG_GFX1250_ATTN_FP8_OUT = EnvBool(False)
+    # With SGLANG_GFX1250_ATTN_FP8_OUT: output_scale = v_descale * 2^-shift; one int or one per layer (comma list);
+    # -1 keeps a layer on the bf16 output + per-token quant.
+    SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT = EnvStr("")
+    # Calibration only: directory for per-layer decode attention-output statistics (max |out|, sub-normal fractions).
+    SGLANG_GFX1250_ATTN_OUT_STATS = EnvStr("")
+    # Numerics check run only (with ATTN_FP8_OUT + ATTN_OUT_STATS): decode attention also writes the bf16 output, and
+    # the stats add per-layer RMS of (FP8 x scale - bf16) and of today's per-token quant path, both / RMS(bf16).
+    SGLANG_GFX1250_ATTN_FP8_OUT_CHECK = EnvBool(False)
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
     SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)
@@ -1212,6 +1235,13 @@ class Envs:
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
+    # Keep the separate static decode-Q quantizer instead of producing unit-scale
+    # FP8 Q in the fused RoPE/KV writer on supported gfx1250 decode batches.
+    SGLANG_DISABLE_AITER_ROPE_FP8_Q = EnvBool(False)
+    # Keep ordinary decode logits on vocabulary shards until sampling. Only
+    # unmodified greedy batches use the candidate reduction; other consumers
+    # materialize full logits after TP ranks agree on the collective payload.
+    SGLANG_ENABLE_SHARDED_GREEDY_DECODE = EnvBool(False)
     # Select the gate/up tile layout for AITER MoE: True -> interleave
     # (matches FlyDSL `gate_mode="interleave"` kernels), False -> separated
     # (matches `gate_mode="separated"`, the layout used by gptoss_fp4 tuned
@@ -1233,10 +1263,23 @@ class Envs:
     # at TP1, flat 320-768), and 16 put decode on FlyDSL (-19% throughput).
     SGLANG_GFX1250_W4A8_FLYDSL = EnvBool(False)
     SGLANG_GFX1250_W4A8_FLYDSL_MIN_TOKENS = EnvInt(384)
+    # With SGLANG_GFX1250_W4A8_FLYDSL under expert parallelism (a2a none or MORI): the
+    # local experts in FlyDSL's layout too, every batch on the gluon kernels over its
+    # views (FlyDSL's own forward has no EP form). Off: EP keeps the triton layout.
+    SGLANG_GFX1250_W4A8_EP_GLUON = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE, torch-gather path: one Triton kernel gathers the
     # expert-sorted rows, zero-pads them to the gluon K and downcasts them to static fp8,
     # in place of pad + index math + gather + downcast (six kernels per layer at decode).
     SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT = EnvBool(False)
+    # Skip the complete final zero-padding FC1 tile for the c168 TP2 Gluon
+    # path. Requires original-intermediate metadata from prepared weights.
+    SGLANG_GFX1250_W4A8_ZERO_PAD_FC1 = EnvBool(False)
+    # Skip declared zero weight columns in the primary gfx1250 FC2 TDM reads.
+    SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K = EnvBool(False)
+    # Also declare the zero padding (the two flags above) at every decode batch
+    # <= 168 and at TP1 (intermediate 2880), not only c168 TP2. aiter consumes the
+    # declarations only with AITER_GPT_OSS_MOE_GENERAL.
+    SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE routes from the raw router logits itself: bypass the
     # model's TopK (one top-k softmax kernel and its glue per layer that nothing reads).
     SGLANG_GFX1250_W4A8_BYPASS_TOPK = EnvBool(False)
@@ -1311,6 +1354,10 @@ class Envs:
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
+    # Static FP8 Q for generic unified prefill/extend over FP8 KV changes
+    # numerics; enable only with model accuracy validation. Muse keeps its
+    # existing dynamic Q policy and fallbacks.
+    SGLANG_ENABLE_AITER_FP8_PREFILL_Q = EnvBool(False)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)
     # Smaller MegaMoEV2 capacity for decode steps; a step with an extend on any
     # DP rank keeps SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR. Must hold one rank's

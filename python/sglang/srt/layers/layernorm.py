@@ -1076,6 +1076,24 @@ class RMSNorm(BaseFusedOp):
             self, x, residual, post_residual_addition, self.weight, use_attn_tp_group
         )
 
+    def forward_with_allreduce_fusion_quant_per_token(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+    ):
+        """Fused TP all-reduce + residual add + RMSNorm + per-token FP8 (gfx1250 AITER
+        Lamport, SGLANG_GFX1250_LAMPORT_AR_RMS): ``((x_fp8, scale [M, 1]), residual)``,
+        or None so the caller takes its BF16 fused path. TP group only."""
+        if residual is None or not _use_aiter or get_parallel().tp_size <= 1:
+            return None
+        from sglang.srt.distributed import (
+            tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_token,
+        )
+
+        return tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_token(
+            x, residual, self.weight, self.variance_epsilon
+        )
+
     def forward_with_allreduce_fusion_quant_per_group(
         self,
         x: torch.Tensor,

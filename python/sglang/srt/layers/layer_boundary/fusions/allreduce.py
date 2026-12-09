@@ -69,15 +69,15 @@ def attn_input_fusions(plan, read=NORM_QUANT_READOUT) -> Tuple[Callable, ...]:
         and get_exec().comm.enable_aiter_allreduce_fusion
         and hasattr(plan.norm, "forward_with_allreduce_fusion_quant_per_group")
     )
-    return (
-        *given,
-        partial(
-            fused_attn_input,
-            plan,
-            fuses_quant=fuses_quant,
-            keep_bf16=fuses_quant and read.fp8_input is Fp8Input.TUPLE_AND_BF16,
-        ),
+    own = partial(
+        fused_attn_input,
+        plan,
+        fuses_quant=fuses_quant,
+        keep_bf16=fuses_quant and read.fp8_input is Fp8Input.TUPLE_AND_BF16,
     )
+    # The boundary passes the consumer's quant_format only to fusions that say so.
+    own.accepts_quant_format = True
+    return (*given, own)
 
 
 def fused_attn_input(
@@ -89,6 +89,7 @@ def fused_attn_input(
     *,
     fuses_quant: bool,
     keep_bf16: bool,
+    quant_format: str = "",
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """Complete the sum the previous layer left, add it to the residual and
     apply the input norm in one aiter or flashinfer kernel; None when the
@@ -108,6 +109,20 @@ def fused_attn_input(
         or flashinfer_ar_fusion_applies(hidden_states.shape[0])
     ):
         return None
+    if (
+        quant_format == "fp8_per_token"
+        and _use_aiter
+        # the same opt-out as the per-group fused quant above
+        and not get_bool_env_var("SGLANG_DISABLE_FUSED_AR_QUANT", default="false")
+        and hasattr(plan.norm, "forward_with_allreduce_fusion_quant_per_token")
+    ):
+        # gfx1250 (SGLANG_GFX1250_LAMPORT_AR_RMS): the per-token FP8 input the
+        # consumer asked for, from the same Lamport launch; None -> BF16 below.
+        quant_result = plan.norm.forward_with_allreduce_fusion_quant_per_token(
+            hidden_states, residual
+        )
+        if quant_result is not None:
+            return quant_result
     if fuses_quant:
         # Falls back to AR+RMSNorm + separate quant internally when the
         # fully-fused kernel cannot service the shape.

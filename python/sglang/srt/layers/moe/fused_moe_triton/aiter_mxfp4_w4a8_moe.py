@@ -60,6 +60,24 @@ _FLYDSL_DIM_ALIGN = 256
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
 _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
+_ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
+_ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
+
+
+def _zero_pad_shape_ok(intermediate_size: int, num_tokens: int) -> bool:
+    """Batch/partition scope of the zero-padding declarations: c168 TP2 (the
+    measured point), or with SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL any
+    decode batch <= 168 at TP2 (1440) or TP1 (2880). The declaration is about
+    the loader's zero weights, so it holds at any batch; aiter decides whether
+    a kernel uses it."""
+    if intermediate_size == 1440 and num_tokens == 168:
+        return True
+    return (
+        _ZERO_PAD_GENERAL
+        and intermediate_size in (1440, 2880)
+        and 0 < num_tokens <= 168
+    )
 
 
 @triton.jit
@@ -69,6 +87,7 @@ def _gather_pad_static_fp8_kernel(
     gather_idx_ptr,
     scale_ptr,
     topk,
+    rows,
     cols,
     width,
     stride_x,
@@ -80,6 +99,9 @@ def _gather_pad_static_fp8_kernel(
     r = tl.program_id(0).to(tl.int64)
     # gather_idx may be uint16 (aiter routing picks the narrowest index type)
     src = (tl.load(gather_idx_ptr + r).to(tl.int32) // topk).to(tl.int64)
+    # Under EP, ep_sort_routing leaves sentinel-bin entries unwritten; the GEMMs never
+    # read those rows, but the load must stay in bounds.
+    src = tl.minimum(tl.maximum(src, 0), rows - 1)
     offs = tl.arange(0, BLOCK_N)
     x = tl.load(x_ptr + src * stride_x + offs, mask=offs < cols, other=0.0)
     scale = tl.load(scale_ptr)
@@ -111,6 +133,7 @@ def _gather_pad_static_fp8(
             gather_idx,
             scale,
             topk,
+            x.shape[0],
             x.shape[-1],
             width,
             x.stride(0),
@@ -182,7 +205,6 @@ def _ep_routing(
     partial outputs are summed across ranks by the layer's all-reduce.
     """
     num_tokens, n_expts_tot = router_logits.shape
-    n_gates = num_tokens * topk
     device = router_logits.device
 
     if renormalize:
@@ -193,6 +215,39 @@ def _ep_routing(
         topk_weights, topk_ids = torch.topk(probs, topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32).contiguous()
     topk_weights = topk_weights.contiguous()
+    num_local_tokens = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
+    return _ep_sort(
+        routing_mod,
+        topk_ids,
+        topk_weights,
+        expert_map,
+        num_local_experts,
+        num_local_tokens,
+        n_expts_tot,
+    )
+
+
+def _ep_sort(
+    routing_mod,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    expert_map: torch.Tensor,
+    num_local_experts: int,
+    num_local_tokens: torch.Tensor,
+    n_expts_tot: int,
+):
+    """Expert-sort routed rows for one expert-parallel rank.
+
+    ``topk_ids`` [M, topk] int32 holds GLOBAL expert ids and ``topk_weights``
+    [M, topk] fp32 their gate weights. Gates of experts another rank owns land
+    in the sentinel bin and are excluded from the GEMM2 reduction via
+    ``gate_valid``. Only rows below ``num_local_tokens`` (a (1,) int32 device
+    tensor) get gates: an all-to-all receive buffer is valid only up to its
+    received-row count.
+    """
+    num_tokens, topk = topk_ids.shape
+    n_gates = num_tokens * topk
+    device = topk_ids.device
 
     # Same block_m heuristic as ``routing()``, keyed off the GLOBAL expert count.
     tokens_per_expt = max(1, n_gates // n_expts_tot)
@@ -201,7 +256,6 @@ def _ep_routing(
         num_local_experts, n_gates, block_m, device
     )
     token_offs_raw, token_offs_pad, block_pid_map = expt_data_bufs[:3]
-    num_local_tokens = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
 
     hist_full, gather_idx, scatter_idx, gate_scal, gate_valid, _ = (
         routing_mod.ep_sort_routing(
@@ -310,9 +364,19 @@ def aiter_w4a8_gfx1250_forward(
     preshuffled: bool = False,
     swizzle_mx_scale: Optional[str] = None,
     pad_hidden_to: Optional[int] = None,
+    dispatched: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    intermediate_size: Optional[int] = None,
 ) -> torch.Tensor:
     """MXFP4 W4A8 GPT-OSS MoE forward for gfx1250 via aiter triton
     ``moe_gemm_a8w4``.
+
+    ``dispatched`` = ``(topk_ids, topk_weights, num_valid_rows)`` takes rows an
+    expert-parallel all-to-all (MORI) has already routed and delivered:
+    ``topk_ids`` [M, topk] int32 GLOBAL expert ids, ``topk_weights`` [M, topk]
+    fp32, ``num_valid_rows`` (1,) int32 on the device; ``router_logits`` is
+    unused and ``expert_map`` is required. Output row r is the router-weighted
+    sum over row r's local experts; rows from ``num_valid_rows`` on get no
+    gate and are not meaningful (an all-to-all combine never reads them).
 
     ``w*`` / ``w*_scale`` / ``w*_bias`` must already be in the
     ``moe_gemm_a8w4`` layout produced by :func:`prepare_w4a8_gfx1250_weights`,
@@ -336,7 +400,6 @@ def aiter_w4a8_gfx1250_forward(
     fused_gather_quant = (
         _FUSED_GATHER_QUANT
         and not _KERNEL_GATHER
-        and expert_map is None
         and not apply_router_weight_on_input
         and hidden_states.stride(-1) == 1
     )
@@ -347,7 +410,28 @@ def aiter_w4a8_gfx1250_forward(
             hidden_states, (0, pad_hidden_to - hidden_states.shape[-1])
         )
 
-    if expert_map is not None:
+    if dispatched is not None:
+        if expert_map is None:
+            raise ValueError("dispatched rows need the EP expert_map")
+        topk_ids, topk_weights, num_valid_rows = dispatched
+        if topk_ids.shape != (hidden_states.shape[0], topk) or (
+            topk_weights.shape != topk_ids.shape
+        ):
+            raise ValueError(
+                f"dispatched topk_ids {tuple(topk_ids.shape)} / topk_weights "
+                f"{tuple(topk_weights.shape)} do not match "
+                f"{hidden_states.shape[0]} rows x topk {topk}"
+            )
+        routing_data, gather_idx, scatter_idx, gate_valid = _ep_sort(
+            routing_mod,
+            topk_ids.to(torch.int32).contiguous(),
+            topk_weights.to(torch.float32).contiguous(),
+            expert_map,
+            num_local_experts,
+            num_valid_rows,
+            expert_map.numel() - 1,
+        )
+    elif expert_map is not None:
         routing_data, gather_idx, scatter_idx, gate_valid = _ep_routing(
             routing_mod,
             router_logits,
@@ -399,6 +483,20 @@ def aiter_w4a8_gfx1250_forward(
     # GEMM1: FP8 activations x MXFP4 weights, fused SwiGLU, requantize the
     # intermediate to FP8 using the down_proj activation scale (a2_scale) so
     # GEMM2 can consume it directly.
+    fc1_padding = {}
+    if (
+        _ZERO_PAD_FC1
+        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
+        and topk == 4
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and expert_map is None
+        and dispatched is None
+    ):
+        # Loader metadata declares zero gate/up weights and bias after this
+        # original width. Shape alone does not establish a padding contract.
+        fc1_padding["zero_padded_N"] = 2 * intermediate_size
     intermediate_cache1 = moe_gemm_a8w4(
         x_fp8,
         w13_weight,
@@ -418,10 +516,25 @@ def aiter_w4a8_gfx1250_forward(
         limit=gemm1_limit,
         preshuffled=preshuffled,
         backend=backend,
+        **fc1_padding,
     )
 
     # GEMM2: down projection, scatter back to token order and apply the router
     # weights (gammas) unless they were already applied on the input.
+    fc2_padding = {}
+    if (
+        _ZERO_PAD_FC2_K
+        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
+        and topk == 4
+        and preshuffled
+        and backend in (None, "gluon")
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and expert_map is None
+        and dispatched is None
+        and not apply_router_weight_on_input
+    ):
+        # Loader padding initializes trailing packed FP4 weight columns to zero.
+        fc2_padding["zero_padded_K"] = intermediate_size
     intermediate_cache3 = moe_gemm_a8w4(
         intermediate_cache1,
         w2_weight,
@@ -439,6 +552,7 @@ def aiter_w4a8_gfx1250_forward(
         gate_valid=gate_valid,
         preshuffled=preshuffled,
         backend=backend,
+        **fc2_padding,
     )
 
     return intermediate_cache3.contiguous()
@@ -473,6 +587,7 @@ class FlydslW4A8Weights:
     gluon_w2: torch.Tensor
     gluon_w2_scale: torch.Tensor
     gluon_w2_bias: torch.Tensor
+    intermediate_size: Optional[int] = None
 
 
 def _pad_dim(t: torch.Tensor, dim: int, size: int, value) -> torch.Tensor:
@@ -580,6 +695,7 @@ def prepare_w4a8_gfx1250_flydsl_weights(
         hidden_size=hidden,
         hidden_size_padded=hidden_pad,
         gluon_hidden=-(-hidden // _GLUON_K_ALIGN) * _GLUON_K_ALIGN,
+        intermediate_size=inter,
         w13=w13,
         w13_scale=w13_scale,
         w13_bias=w13_bias,

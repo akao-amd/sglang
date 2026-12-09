@@ -57,6 +57,11 @@ from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import dequant_mxfp4
+from sglang.srt.layers.quantization.gfx1250_dense_fp8 import (
+    dense_fp8_enabled,
+    dense_fp8_o_proj_enabled,
+    use_dense_fp8,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -116,6 +121,105 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _attn_fp8_out_shift(layer_id: int) -> int:
+    """SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT: one int for every layer, or a comma list with one int per layer;
+    -1 = that layer keeps the bf16 output + per-token quant."""
+    raw = envs.SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT.get().strip()
+    if not raw:
+        return 0
+    vals = [int(v) for v in raw.split(",")]
+    shift = vals[0] if len(vals) == 1 else vals[layer_id]
+    assert -1 <= shift <= 16, f"SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT out of range: {shift}"
+    return shift
+
+
+class _AttnOutStats:
+    """SGLANG_GFX1250_ATTN_OUT_STATS=<dir> (calibration only): per layer, over decode steps, max |attention out|
+    and the counts of |out| < 2^-6 (e4m3 sub-normal) and < 2^-9 (below the smallest e4m3 sub-normal), in the
+    o_proj input's units (FP8 outputs are scaled back). Updated in place on device buffers, so it also runs inside
+    captured decode graphs; a daemon thread writes <dir>/attn_out_stats_<pid>.json every 20 s."""
+
+    _layers: Dict[int, "_AttnOutStats"] = {}
+    _thread = None
+
+    @classmethod
+    def register(cls, layer_id: int):
+        out_dir = envs.SGLANG_GFX1250_ATTN_OUT_STATS.get()
+        if not out_dir:
+            return None
+        st = cls()
+        cls._layers[layer_id] = st
+        if cls._thread is None:
+            import threading
+
+            cls._thread = threading.Thread(target=cls._dump_loop, args=(out_dir,), daemon=True)
+            cls._thread.start()
+        return st
+
+    def __init__(self):
+        # [amax, n_lt_2^-6, n_lt_2^-9, n_elems, calls, se_fp8, se_per_token, sum_ref^2] float64; the last three
+        # only with SGLANG_GFX1250_ATTN_FP8_OUT_CHECK (the backend then also writes the bf16 reference).
+        self.buf = None
+
+    def update(self, attn_output: torch.Tensor, attn) -> None:
+        if self.buf is None:
+            self.buf = torch.zeros(9, dtype=torch.float64, device=attn_output.device)
+        a = attn_output.float()
+        if attn_output.dtype == torch.float8_e4m3fn:
+            self.buf[8] += (a.abs() >= 448.0).sum().double()  # FP8 codes at the clamp
+            a = a * attn._fp8_out_scale.float()
+            ref = getattr(attn, "_fp8_check_ref", None)
+            if ref is not None:
+                from sglang.srt.layers.quantization.gfx1250_dense_fp8 import (
+                    quantize_activation_per_token,
+                )
+
+                r = ref.float().reshape(a.shape)
+                xq, xs = quantize_activation_per_token(ref.reshape(a.shape[0], -1))
+                pt = (xq.float() * xs.float().reshape(-1, 1)).reshape(a.shape)
+                self.buf[5] += (a - r).pow(2).sum().double()
+                self.buf[6] += (pt - r).pow(2).sum().double()
+                self.buf[7] += r.pow(2).sum().double()
+        a = a.abs()
+        self.buf[0:1] = torch.maximum(self.buf[0:1], a.amax().double().reshape(1))
+        self.buf[1] += (a < 2.0**-6).sum().double()
+        self.buf[2] += (a < 2.0**-9).sum().double()
+        self.buf[3] += float(a.numel())
+        self.buf[4] += 1.0
+
+    @classmethod
+    def _dump_loop(cls, out_dir: str) -> None:
+        import json
+        import os
+        import time
+
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            from sglang.srt.distributed import get_tensor_model_parallel_rank
+
+            rank = f"tp{get_tensor_model_parallel_rank()}_"
+        except Exception:  # noqa: BLE001
+            rank = ""
+        path = os.path.join(out_dir, f"attn_out_stats_{rank}{os.getpid()}.json")
+        while True:
+            time.sleep(20)
+            try:
+                rows = {}
+                for lid, st in sorted(cls._layers.items()):
+                    if st.buf is not None:
+                        amax, lt6, lt9, n, calls, se8, sept, sref, clipped = st.buf.tolist()
+                        rows[lid] = dict(amax=amax, frac_lt_2m6=lt6 / max(n, 1), frac_lt_2m9=lt9 / max(n, 1),
+                                         elems=n, calls=calls, frac_clipped=clipped / max(n, 1))
+                        if sref > 0:
+                            rows[lid].update(rms_fp8_vs_bf16=(se8 / sref) ** 0.5,
+                                             rms_per_token_vs_bf16=(sept / sref) ** 0.5)
+                with open(path + ".tmp", "w") as f:
+                    json.dump(rows, f, indent=1)
+                os.replace(path + ".tmp", path)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("attn out stats dump failed: %s", e)
 
 
 # Aligned with HF's implementation, using sliding window inclusive with the last token
@@ -368,6 +472,12 @@ def moe_impl(layer_id: int, hidden_states: torch.Tensor) -> torch.Tensor:
     return final_hidden_states
 
 
+def _num_tokens(hidden_states) -> int:
+    return (
+        hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+    ).shape[0]
+
+
 class GptOssAttention(nn.Module):
     def __init__(
         self,
@@ -443,6 +553,10 @@ class GptOssAttention(nn.Module):
             params_dtype=params_dtype,
             prefix=add_prefix("o_proj", prefix),
         )
+        if dense_fp8_enabled():
+            use_dense_fp8(self.qkv_proj)
+        if dense_fp8_o_proj_enabled():
+            use_dense_fp8(self.o_proj)
 
         self.rotary_emb = get_rope(
             self.head_dim,
@@ -465,6 +579,32 @@ class GptOssAttention(nn.Module):
             rotary_emb=self.rotary_emb,
         )
         self.layer_id = layer_id
+        # SGLANG_GFX1250_ATTN_FP8_OUT: the decode attention hands the FP8 o_proj its input directly.
+        self._attn_fp8_out_rows = None
+        if dense_fp8_o_proj_enabled() and envs.SGLANG_GFX1250_ATTN_FP8_OUT.get():
+            # Power-of-two shift of the FP8 output scale (output_scale = v_descale * 2^-shift): lifts small
+            # attention outputs out of e4m3 sub-normals; chosen per layer from a calibration of max |out|.
+            # A shift of -1 keeps that layer on today's bf16 output + per-token quant (a layer that fails the
+            # served-shape RMS gate).
+            shift = _attn_fp8_out_shift(layer_id)
+            if shift >= 0:
+                self.attn.fp8_out_for_o_proj = True
+                self.attn.fp8_out_shift = shift
+        self._out_stats = _AttnOutStats.register(layer_id)
+
+    def _o_proj_input(self, attn_output: torch.Tensor):
+        """FP8 attention output (SGLANG_GFX1250_ATTN_FP8_OUT) -> the (x_fp8, x_scale[M]) tuple the FP8 o_proj
+        takes: every row has the attention's static scale v_descale. The rows buffer is made once, on the
+        first (eager warmup) call, and sliced afterwards, so a captured graph adds no fill kernel."""
+        if attn_output.dtype != torch.float8_e4m3fn:
+            return attn_output
+        m = attn_output.shape[0]
+        rows = self._attn_fp8_out_rows
+        if rows is None or rows.numel() < m:
+            scale = self.attn._fp8_out_scale.reshape(1).float()  # v_descale * 2^-shift
+            rows = scale.expand(max(m, 4096)).contiguous()
+            self._attn_fp8_out_rows = rows
+        return attn_output, rows[:m]
 
     def forward_prepare(
         self,
@@ -472,7 +612,8 @@ class GptOssAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        if hidden_states.shape[0] == 0:
+        # (x_fp8, x_scale) when the input norm quantized it (SGLANG_GFX1250_GPT_OSS_DENSE_FP8).
+        if _num_tokens(hidden_states) == 0:
             return hidden_states, forward_batch, None
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -485,7 +626,9 @@ class GptOssAttention(nn.Module):
             return hidden_states
         q, k, v, fb, positions = inner_state
         attn_output = self.attn(q, k, v, fb, positions=positions, sinks=self.sinks)
-        output, _ = self.o_proj(attn_output)
+        if self._out_stats is not None and fb.forward_mode.is_decode():
+            self._out_stats.update(attn_output, self.attn)
+        output, _ = self.o_proj(self._o_proj_input(attn_output))
         return output
 
     def forward(
@@ -582,6 +725,7 @@ class GptOssDecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
+        self.dense_fp8 = dense_fp8_enabled()
 
     @staticmethod
     def stage_facts(config: GptOssConfig, layer_id: int):
@@ -605,11 +749,21 @@ class GptOssDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         capture_output=None,
     ) -> torch.Tensor:
+        # The FP8 qkv_proj takes the quantized read or a BF16 input (a fusion that
+        # completes the sum with the read returns BF16).
+        attn_quant = (
+            "fp8_per_token"
+            if self.dense_fp8 and self.attn_boundary.reads_quantized(forward_batch)
+            else ""
+        )
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture=capture_output,
+            **({"quant_format": attn_quant} if attn_quant else {}),
         )
 
-        if hidden_states.shape[0] != 0:
+        if _num_tokens(hidden_states) != 0:
             hidden_states = self.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,

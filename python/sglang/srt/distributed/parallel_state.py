@@ -899,6 +899,11 @@ class GroupCoordinator:
         if ca_comm is None or getattr(ca_comm, "disabled", True):
             return None
 
+        if self._lamport_ar_rms_takes(input_, residual_inp_, weight_):
+            # One launch, no barrier or registered input: the same call eager, in
+            # warmup and inside a captured graph.
+            return ca_comm.lamport_fused_ar_rms(input_, residual_inp_, weight_, eps)
+
         # Prefer communicator-native fused API when provided.
         if hasattr(ca_comm, "fused_allreduce_rmsnorm"):
             try:
@@ -946,6 +951,44 @@ class GroupCoordinator:
             use_1stage_ar,
         )
         return fused_outputs
+
+    def _lamport_ar_rms_takes(
+        self,
+        input_: torch.Tensor,
+        residual_inp_: torch.Tensor,
+        weight_: torch.Tensor,
+    ) -> bool:
+        """SGLANG_GFX1250_LAMPORT_AR_RMS: whether AITER's Lamport one-shot AR + RMSNorm
+        takes this call. should_lamport_ar_rms reads shapes, dtypes and the size cap
+        only, never addresses, so every rank decides the same (the kernel waits for its
+        peers: ranks on different routes would hang)."""
+        if not envs.SGLANG_GFX1250_LAMPORT_AR_RMS.get():
+            return False
+        ca_comm = self.ca_comm
+        if ca_comm is None or getattr(ca_comm, "disabled", True):
+            return False
+        should = getattr(ca_comm, "should_lamport_ar_rms", None)
+        return should is not None and should(
+            input_, residual_inp_, weight_, weight_.numel()
+        )
+
+    def fused_allreduce_rmsnorm_quant_per_token(
+        self,
+        input_: torch.Tensor,
+        residual_inp_: torch.Tensor,
+        weight_: torch.Tensor,
+        eps: float,
+    ) -> Optional[Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]]:
+        """Fused all-reduce + residual add + RMSNorm + per-token FP8 in one AITER Lamport
+        launch (gfx1250, SGLANG_GFX1250_LAMPORT_AR_RMS): ``((x_fp8, scale [M, 1] fp32),
+        residual_out)``, the per-token contract of aiter's per_token_quant_hip. None when
+        the Lamport kernel does not take the call."""
+        if not self._lamport_ar_rms_takes(input_, residual_inp_, weight_):
+            return None
+        out, residual_out, scale = self.ca_comm.lamport_fused_ar_rms_quant(
+            input_, residual_inp_, weight_, eps
+        )
+        return (out, scale), residual_out
 
     def fused_allreduce_rmsnorm_quant_per_group(
         self,
