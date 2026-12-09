@@ -76,6 +76,8 @@ def parse_args():
     p.add_argument("--arms", default="stock,megamoe:G3:O1",
                    help="comma list: stock | megamoe:G<1|2|3>:O<0|1>; the first arm is the baseline")
     p.add_argument("--replays", type=int, default=20, help="timed graph replays per arm, sample and round")
+    p.add_argument("--warmup-s", type=float, default=10.0,
+                   help="seconds of baseline replays on both ranks before timing (clocks and power settle)")
     p.add_argument("--rounds", type=int, default=3, help="rounds of the arm sequence; the baseline also closes it")
     p.add_argument("--check", action="store_true", help="compare each arm's output to the baseline (sample 0)")
     p.add_argument("--trace", help="directory for one torch-profiler trace per arm (rank 0, sample 0)")
@@ -106,8 +108,9 @@ def synthetic_layer(layer, rank, device):
         w2_scale=torch.randint(118, 128, (E, H, I_RANK // 32), **u8),
         w2_bias=(torch.randn((E, H), device=device, generator=g) * 0.5) if rank == 0
         else torch.zeros((E, H), device=device),
-        a13=torch.tensor(0.05, device=device),
-        a2=torch.tensor(0.05, device=device),
+        # Static FP8 scales sized so neither GEMM input exceeds the e4m3 range.
+        a13=torch.tensor(0.01, device=device),
+        a2=torch.tensor(0.25, device=device),
     )
 
 
@@ -278,10 +281,12 @@ def main():
             got = [layer_call(arm, l).float().clone() for l in range(L)]
             rel = [float((a - b).norm() / b.norm().clamp_min(1e-30)) for a, b in zip(got, ref)]
             bits = [int((a != b).sum()) for a, b in zip(got, ref)]
+            bad = (sum(int((~t.isfinite()).sum()) for t in ref), sum(int((~t.isfinite()).sum()) for t in got))
             report["check"][arm["name"]] = dict(max_rel_l2=max(rel), mean_rel_l2=statistics.mean(rel),
-                                                differing_values_max_layer=max(bits), values_per_layer=rows * H)
+                                                differing_values_max_layer=max(bits), values_per_layer=rows * H,
+                                                nonfinite_baseline=bad[0], nonfinite_arm=bad[1])
             log(f"check {arm['name']} vs {arms[0]['name']}: rel L2 max {max(rel):.2e} mean {statistics.mean(rel):.2e}; "
-                f"max differing values/layer {max(bits)}/{rows * H}")
+                f"max differing values/layer {max(bits)}/{rows * H}; non-finite {bad[0]} / {bad[1]}")
 
     # One graph per arm: the MoE phase of one decode step (all layers).
     graphs = {}
@@ -324,11 +329,21 @@ def main():
         return times
 
     sequence = [a["name"] for a in arms]
+    load_sample(samples[0])
+    dist.barrier()
+    t_end = time.time() + args.warmup_s
+    while time.time() < t_end:
+        for _ in range(10):
+            graphs[sequence[0]].replay()
+        torch.cuda.synchronize()
+    dist.barrier()
+    log(f"warm-up {args.warmup_s:.0f} s done")
+    report["timing_start_unix"] = time.time()
     for r in range(args.rounds):
         for name in sequence + ([sequence[0]] if r == args.rounds - 1 else []):
             for s in samples:
                 t = measure(name, s)
-                report["timing"].append(dict(round=r, arm=name, sample=s, step_us=t))
+                report["timing"].append(dict(round=r, arm=name, sample=s, step_us=t, end_unix=time.time()))
         log(f"round {r + 1}/{args.rounds} done")
 
     # Summary: per arm, the median over replays of each (round, sample), then the median of those.
