@@ -1247,6 +1247,8 @@ class Envs:
     SGLANG_GPT_OSS_MEGAMOE = EnvBool(False)
     SGLANG_GPT_OSS_MEGAMOE_OVERLAP = EnvBool(False)
     SGLANG_GPT_OSS_MEGAMOE_ROWS = EnvStr("168")
+    # Resident workgroups per CU of the prepared MoE core (1, 2 or 3).
+    SGLANG_GPT_OSS_MEGAMOE_CTA_PER_CU = EnvInt(1)
     # Keep the separate static decode-Q quantizer instead of producing unit-scale
     # FP8 Q in the fused RoPE/KV writer on supported gfx1250 decode batches.
     SGLANG_DISABLE_AITER_ROPE_FP8_Q = EnvBool(False)

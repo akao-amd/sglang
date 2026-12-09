@@ -153,6 +153,7 @@ def test_repeated_preparation_reuses_storage_and_agrees_after_failure(monkeypatc
         SGLANG_GPT_OSS_MEGAMOE=SimpleNamespace(get=lambda: True),
         SGLANG_GPT_OSS_MEGAMOE_OVERLAP=SimpleNamespace(get=lambda: overlap.enabled),
         SGLANG_GPT_OSS_MEGAMOE_ROWS=SimpleNamespace(get=lambda: rows_config.value),
+        SGLANG_GPT_OSS_MEGAMOE_CTA_PER_CU=SimpleNamespace(get=lambda: 1),
     )
     parallel = SimpleNamespace(
         tp_size=2, tp_rank=0, moe_ep_size=1, moe_tp_size=2, moe_dp_size=1,
@@ -268,3 +269,20 @@ def test_native_gpu_preparation_keeps_weight_storage():
     if not admitted:
         pytest.skip(f"native resource admission refused: {engine.refusal_reasons}")
     assert engine._output_buffer is output
+
+
+def test_binding_forwards_resident_grid_factor():
+    weights = SimpleNamespace(
+        w13=torch.empty((2, 4, 8), dtype=torch.uint8),
+        w13_scale=torch.empty((2, 4, 1), dtype=torch.uint8),
+        w13_bias=torch.empty((2, 4), dtype=torch.float32),
+        w2=torch.empty((2, 4, 8), dtype=torch.uint8),
+        w2_scale=torch.empty((2, 4, 1), dtype=torch.uint8),
+        w2_bias=torch.empty((2, 4), dtype=torch.float32),
+    )
+    a13 = torch.tensor(0.25, dtype=torch.float32)
+    a2 = torch.tensor(0.5, dtype=torch.float32)
+    default = MODULE.make_binding(weights, a13, a2, 0, (168,), Engine)
+    tuned = MODULE.make_binding(weights, a13, a2, 0, (168,), Engine, cta_per_cu=3)
+    assert default.engine.kwargs["cta_per_cu"] == 1
+    assert tuned.engine.kwargs["cta_per_cu"] == 3

@@ -99,16 +99,16 @@ class GptOssMegaMoEBinding:
             raise RuntimeError("GPT-OSS MegaMoE must return its prepared output buffer")
         if rows not in self.logged_rows:
             logger.info(
-                "GPT-OSS MegaMoE dispatched rank %s layer %s rows %s overlap %s",
+                "GPT-OSS MegaMoE dispatched rank %s layer %s rows %s overlap %s cta_per_cu %s",
                 getattr(self.engine, "rank", None), self.layer_id, rows,
-                self.engine.enable_overlap,
+                self.engine.enable_overlap, getattr(self.engine, "cta_per_cu", None),
             )
             self.logged_rows.add(rows)
         return result
 
 
 def make_binding(weights, a13_scale, a2_scale, rank, row_buckets, engine_factory,
-                 output_storage=None, overlap=False):
+                 output_storage=None, overlap=False, cta_per_cu=1):
     """Prepare an engine over existing weight storage, without copying weights."""
     rows = tuple(sorted(set(row_buckets)))
     engine = engine_factory(
@@ -119,7 +119,7 @@ def make_binding(weights, a13_scale, a2_scale, rank, row_buckets, engine_factory
         w2_scale=weights.w2_scale.view(weights.w2.shape[0], weights.w2.shape[1], -1),
         w2_bias=weights.w2_bias,
         a13_scale=a13_scale, a2_scale=a2_scale, rank=rank, row_buckets=rows,
-        enable_overlap=overlap,
+        enable_overlap=overlap, cta_per_cu=cta_per_cu,
     )
     signature = _weight_signature(weights, a13_scale, a2_scale)
     device = weights.w13.device
@@ -198,6 +198,13 @@ def prepare_gpt_oss_megamoe(model, row_buckets):
     if not rows:
         return
     overlap = envs.SGLANG_GPT_OSS_MEGAMOE_OVERLAP.get()
+    cta_per_cu = envs.SGLANG_GPT_OSS_MEGAMOE_CTA_PER_CU.get()
+    if cta_per_cu not in (1, 2, 3):
+        logger.error(
+            "GPT-OSS MegaMoE rank %s refused: SGLANG_GPT_OSS_MEGAMOE_CTA_PER_CU must be 1, 2 or 3",
+            parallel.tp_rank,
+        )
+        return
     shared_output = getattr(model, "gpt_oss_megamoe_output", None)
     total_workspace = 0
     total_weights = 0
@@ -224,6 +231,7 @@ def prepare_gpt_oss_megamoe(model, row_buckets):
                     existing is not None and existing.requested_rows == frozenset(rows)
                     and existing.weight_signature == signature
                     and existing.engine.enable_overlap == overlap
+                    and getattr(existing.engine, "cta_per_cu", 1) == cta_per_cu
                 ):
                     binding = existing
                 else:
@@ -236,7 +244,7 @@ def prepare_gpt_oss_megamoe(model, row_buckets):
                     binding = make_binding(
                         weights, block.experts.w13_input_scale, block.experts.w2_input_scale,
                         parallel.tp_rank, rows, GptOssMegaMoEEngine, shared_output,
-                        overlap=overlap,
+                        overlap=overlap, cta_per_cu=cta_per_cu,
                     )
             except Exception as exc:
                 binding = None
