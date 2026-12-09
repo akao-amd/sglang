@@ -375,6 +375,7 @@ def aiter_w4a8_gfx1250_forward(
     pad_hidden_to: Optional[int] = None,
     dispatched: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     intermediate_size: Optional[int] = None,
+    preselected: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """MXFP4 W4A8 GPT-OSS MoE forward for gfx1250 via aiter triton
     ``moe_gemm_a8w4``.
@@ -419,7 +420,15 @@ def aiter_w4a8_gfx1250_forward(
             hidden_states, (0, pad_hidden_to - hidden_states.shape[-1])
         )
 
-    if dispatched is not None:
+    if preselected is not None:
+        if dispatched is not None or expert_map is not None or topk != 4:
+            raise ValueError("preselected decode routing requires TP E128/top4 without EP")
+        topk_weights, topk_ids = preselected
+        routing_data, gather_idx, scatter_idx = routing_mod.routing_from_topk(
+            topk_weights, topk_ids
+        )
+        gate_valid = None
+    elif dispatched is not None:
         if expert_map is None:
             raise ValueError("dispatched rows need the EP expert_map")
         topk_ids, topk_weights, num_valid_rows = dispatched

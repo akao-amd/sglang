@@ -1303,6 +1303,10 @@ class Envs:
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
+    # GPT-OSS TP2: prepared MoE core over existing FlyDSL-layout weights.
+    SGLANG_GPT_OSS_MEGAMOE = EnvBool(False)
+    SGLANG_GPT_OSS_MEGAMOE_OVERLAP = EnvBool(False)
+    SGLANG_GPT_OSS_MEGAMOE_ROWS = EnvStr("168")
     # Keep the separate static decode-Q quantizer instead of producing unit-scale
     # FP8 Q in the fused RoPE/KV writer on supported gfx1250 decode batches.
     SGLANG_DISABLE_AITER_ROPE_FP8_Q = EnvBool(False)

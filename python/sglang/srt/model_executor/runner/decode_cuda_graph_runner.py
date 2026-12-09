@@ -676,6 +676,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._padded_glue = self._draft_metadata_glue and not self.ragged_verify_mode
 
         # --- capture --------------------------------------------------
+        if (
+            envs.SGLANG_GPT_OSS_MEGAMOE.get()
+            and get_parallel().moe_ep_size == 1
+            and self.capture_forward_mode == ForwardMode.DECODE
+        ):
+            from sglang.srt.layers.moe.fused_moe_triton.gpt_oss_megamoe import (
+                prepare_gpt_oss_megamoe,
+            )
+
+            buckets = [bs * self.captured_req_width for bs in self.capture_bs]
+            prepare_gpt_oss_megamoe(model_runner.model, buckets)
         try:
             with model_capture_mode():
                 self.capture()

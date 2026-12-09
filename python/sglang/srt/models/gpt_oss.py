@@ -408,6 +408,19 @@ class GptOssSparseMoeBlock(nn.Module):
             ans = final_hidden_states.view(num_tokens, hidden_dim_unpadded)
         return ans
 
+    def _forward_experts(self, hidden_states, router_input):
+        topk_output = None
+        if envs.SGLANG_GPT_OSS_MEGAMOE.get() and get_parallel().moe_ep_size == 1:
+            from sglang.srt.layers.moe.fused_moe_triton.gpt_oss_megamoe import (
+                gpt_oss_router_topk,
+            )
+
+            topk_output = gpt_oss_router_topk(self, router_input)
+        if topk_output is None:
+            router_logits, _ = self.router(router_input)
+            topk_output = self.topk(router_input, router_logits)
+        return self.experts(hidden_states, topk_output)
+
     def get_moe_weights(self):
         return [
             x.data
@@ -441,9 +454,7 @@ class GptOssSparseMoeBlock(nn.Module):
         if is_in_tc_piecewise_cuda_graph():
             final_hidden_states = moe_impl(self.layer_id, hidden_states)
         else:
-            router_logits, _ = self.router(router_input)
-            topk_output = self.topk(router_input, router_logits)
-            final_hidden_states = self.experts(hidden_states, topk_output)
+            final_hidden_states = self._forward_experts(hidden_states, router_input)
 
         # When input was pre-padded, FusedMoE.forward_impl captured the
         # padded width as `origin_hidden_states_dim` and skipped its own
@@ -464,9 +475,10 @@ class GptOssSparseMoeBlock(nn.Module):
 def moe_impl(layer_id: int, hidden_states: torch.Tensor) -> torch.Tensor:
     forward_context = get_tc_piecewise_forward_context()
     moe_fusion = forward_context.moe_fusions[layer_id]
-    router_logits, _ = moe_fusion.router(hidden_states)
-    topk_output = moe_fusion.topk(hidden_states, router_logits)
-    final_hidden_states = moe_fusion.experts(hidden_states, topk_output)
+    router_input = hidden_states
+    if envs.SGLANG_GPT_OSS_MEGAMOE.get() and get_parallel().moe_ep_size == 1:
+        router_input = hidden_states[..., :moe_fusion.hidden_size]
+    final_hidden_states = moe_fusion._forward_experts(hidden_states, router_input)
     return final_hidden_states
 
 
@@ -914,6 +926,8 @@ class GptOssForCausalLM(nn.Module):
         )
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
+        if envs.SGLANG_GPT_OSS_MEGAMOE.get() and get_parallel().moe_ep_size == 1:
+            self.precompile_kernels_after_loading = self._prepare_optional_router
 
         self._routed_experts_weights_of_layer = LazyValue(
             lambda: {
@@ -926,6 +940,13 @@ class GptOssForCausalLM(nn.Module):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
+
+    def _prepare_optional_router(self):
+        from sglang.srt.layers.moe.fused_moe_triton.gpt_oss_megamoe import (
+            prepare_gpt_oss_router,
+        )
+
+        prepare_gpt_oss_router(self)
 
     @torch.no_grad()
     def forward(
