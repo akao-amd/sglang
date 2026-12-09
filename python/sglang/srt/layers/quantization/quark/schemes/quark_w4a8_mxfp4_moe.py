@@ -270,6 +270,7 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             prepare_w4a8_gfx1250_weights,
         )
 
+        self.gpt_oss_megamoe = None
         self.ep_expert_map = None
         self.num_local_experts = layer.w13_weight.shape[0]
         if getattr(layer, "moe_ep_size", 1) > 1:
@@ -713,12 +714,43 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             alpha = cfg.gemm1_alpha if cfg.gemm1_alpha is not None else 1.702
             limit = cfg.gemm1_clamp_limit or cfg.swiglu_limit or 7.0
 
+            preselected = None
+            if envs.SGLANG_GPT_OSS_MEGAMOE.get():
+                from sglang.srt.layers.moe.fused_moe_triton.gpt_oss_megamoe import (
+                    GptOssRoutes,
+                )
+
+                if isinstance(topk_output, GptOssRoutes):
+                    engine = getattr(self, "gpt_oss_megamoe", None)
+                    if engine is not None and not cfg.apply_router_weight_on_input:
+                        from sglang.srt.model_executor.forward_context import (
+                            get_forward_context,
+                            has_forward_context,
+                        )
+
+                        valid_rows = None
+                        if has_forward_context():
+                            get_bound = get_forward_context().moe_num_token_non_padded
+                            if get_bound is not None:
+                                valid_rows = get_bound()
+                        output = engine.forward(
+                            x, topk_output.topk_weights, topk_output.topk_ids, valid_rows
+                        )
+                        if output is not None:
+                            return StandardCombineInput(hidden_states=output)
+                    if (
+                        self.ep_expert_map is None and 17 <= x.shape[0] <= 256
+                        and not cfg.apply_router_weight_on_input
+                    ):
+                        preselected = (topk_output.topk_weights, topk_output.topk_ids)
+
             fw = self.flydsl_weights
             if (
                 fw is not None
                 and self.ep_expert_map is None
                 and x.shape[0] >= FLYDSL_MIN_TOKENS
                 and not cfg.apply_router_weight_on_input
+                and preselected is None
             ):
                 output = aiter_w4a8_gfx1250_flydsl_forward(
                     hidden_states=x,
@@ -742,6 +774,7 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 apply_router_weight_on_input=cfg.apply_router_weight_on_input,
                 expert_map=self.ep_expert_map,
                 num_local_experts=self.num_local_experts,
+                **({"preselected": preselected} if preselected is not None else {}),
                 **self._gfx1250_gemm_weights(layer),
             )
             return StandardCombineInput(hidden_states=output)

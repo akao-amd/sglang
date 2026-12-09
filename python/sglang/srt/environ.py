@@ -1163,6 +1163,14 @@ class Envs:
     # (output_scale = v_descale: ~a convex combination of V, so within V's FP8 range up to a few % from FP8-rounded
     # P, which the kernels clamp at +-448), replacing the standalone per-token quant before o_proj. Off by default.
     SGLANG_GFX1250_ATTN_FP8_OUT = EnvBool(False)
+    # gfx1250 gpt-oss decode with SGLANG_GFX1250_GPT_OSS_DENSE_FP8 (SGLANG_GPT_OSS_PRE): qkv_proj, RoPE and the paged KV
+    # cache write run as one launch (AITER gemm_a8w8_rope_kv, the gemm_a8w8 ROPE_KV epilogue) instead of the GEMM
+    # followed by the fused RoPE + KV-cache kernel. Falls back to the two launches whenever a precondition fails.
+    # Off by default.
+    SGLANG_GPT_OSS_PRE = EnvBool(False)
+    # <dir>: per-layer served decode routing statistics (expert counts, active experts, busiest rows, padded rows),
+    # written every 20 s; one extra router GEMM + top-k per layer, so for measurement arms only. Off by default.
+    SGLANG_GPT_OSS_ROUTING_STATS = EnvStr("")
     # With SGLANG_GFX1250_ATTN_FP8_OUT: output_scale = v_descale * 2^-shift; one int or one per layer (comma list);
     # -1 keeps a layer on the bf16 output + per-token quant.
     SGLANG_GFX1250_ATTN_FP8_OUT_SHIFT = EnvStr("")
@@ -1235,6 +1243,10 @@ class Envs:
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
+    # GPT-OSS TP2: prepared MoE core over existing FlyDSL-layout weights.
+    SGLANG_GPT_OSS_MEGAMOE = EnvBool(False)
+    SGLANG_GPT_OSS_MEGAMOE_OVERLAP = EnvBool(False)
+    SGLANG_GPT_OSS_MEGAMOE_ROWS = EnvStr("168")
     # Keep the separate static decode-Q quantizer instead of producing unit-scale
     # FP8 Q in the fused RoPE/KV writer on supported gfx1250 decode batches.
     SGLANG_DISABLE_AITER_ROPE_FP8_Q = EnvBool(False)
@@ -1280,6 +1292,9 @@ class Envs:
     # <= 168 and at TP1 (intermediate 2880), not only c168 TP2. aiter consumes the
     # declarations only with AITER_GPT_OSS_MOE_GENERAL.
     SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL = EnvBool(False)
+    # Extend loader-declared zero tails and sparse FC1 rows to E64 MORI EP
+    # decode, including the receive bucket rounded from 168 to 192 rows.
+    SGLANG_ENABLE_GPT_OSS_EP_ZERO_PAD = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE routes from the raw router logits itself: bypass the
     # model's TopK (one top-k softmax kernel and its glue per layer that nothing reads).
     SGLANG_GFX1250_W4A8_BYPASS_TOPK = EnvBool(False)

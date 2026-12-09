@@ -366,6 +366,7 @@ def aiter_w4a8_gfx1250_forward(
     pad_hidden_to: Optional[int] = None,
     dispatched: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     intermediate_size: Optional[int] = None,
+    preselected: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """MXFP4 W4A8 GPT-OSS MoE forward for gfx1250 via aiter triton
     ``moe_gemm_a8w4``.
@@ -384,6 +385,9 @@ def aiter_w4a8_gfx1250_forward(
     views of FlyDSL's weights made by :func:`prepare_w4a8_gfx1250_flydsl_weights`.
     ``a13_scale`` / ``a2_scale`` are the static per-tensor FP8 activation scales
     for gate_up_proj and down_proj respectively.
+    ``intermediate_size`` is the original width from prepared weights. Under
+    ``SGLANG_ENABLE_GPT_OSS_EP_ZERO_PAD``, it also declares zero tails for
+    E64/H2880/I2880 MORI receive buckets up to 192 rows.
     """
     imported = _import_aiter_w4a8()
     if imported is None:
@@ -397,6 +401,24 @@ def aiter_w4a8_gfx1250_forward(
 
     if hidden_states.shape[0] == 0:
         return hidden_states.new_empty(hidden_states.shape)
+    zero_pad_ep = (
+        envs.SGLANG_ENABLE_GPT_OSS_EP_ZERO_PAD.get()
+        and _ZERO_PAD_GENERAL
+        and dispatched is not None
+        and expert_map is not None
+        and expert_map.numel() == 129
+        and num_local_experts == 64
+        and w13_weight.shape[0] == 64
+        and w2_weight.shape[0] == 64
+        and hidden_states.shape[-1] == 2880
+        and intermediate_size == 2880
+        and 0 < hidden_states.shape[0] <= 192
+    )
+    zero_pad_scope = zero_pad_ep or (
+        expert_map is None
+        and dispatched is None
+        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
+    )
     fused_gather_quant = (
         _FUSED_GATHER_QUANT
         and not _KERNEL_GATHER
@@ -410,7 +432,15 @@ def aiter_w4a8_gfx1250_forward(
             hidden_states, (0, pad_hidden_to - hidden_states.shape[-1])
         )
 
-    if dispatched is not None:
+    if preselected is not None:
+        if dispatched is not None or expert_map is not None or topk != 4:
+            raise ValueError("preselected decode routing requires TP E128/top4 without EP")
+        topk_weights, topk_ids = preselected
+        routing_data, gather_idx, scatter_idx = routing_mod.routing_from_topk(
+            topk_weights, topk_ids
+        )
+        gate_valid = None
+    elif dispatched is not None:
         if expert_map is None:
             raise ValueError("dispatched rows need the EP expert_map")
         topk_ids, topk_weights, num_valid_rows = dispatched
@@ -486,13 +516,11 @@ def aiter_w4a8_gfx1250_forward(
     fc1_padding = {}
     if (
         _ZERO_PAD_FC1
-        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
+        and zero_pad_scope
         and topk == 4
         and preshuffled
         and backend in (None, "gluon")
         and swizzle_mx_scale == "GFX1250_SCALE"
-        and expert_map is None
-        and dispatched is None
     ):
         # Loader metadata declares zero gate/up weights and bias after this
         # original width. Shape alone does not establish a padding contract.
@@ -524,13 +552,11 @@ def aiter_w4a8_gfx1250_forward(
     fc2_padding = {}
     if (
         _ZERO_PAD_FC2_K
-        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
+        and zero_pad_scope
         and topk == 4
         and preshuffled
         and backend in (None, "gluon")
         and swizzle_mx_scale == "GFX1250_SCALE"
-        and expert_map is None
-        and dispatched is None
         and not apply_router_weight_on_input
     ):
         # Loader padding initializes trailing packed FP4 weight columns to zero.

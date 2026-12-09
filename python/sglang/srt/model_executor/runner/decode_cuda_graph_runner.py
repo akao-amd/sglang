@@ -703,6 +703,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
         # --- capture --------------------------------------------------
+        if envs.SGLANG_GPT_OSS_MEGAMOE.get():
+            from sglang.srt.layers.moe.fused_moe_triton.gpt_oss_megamoe import (
+                prepare_gpt_oss_megamoe,
+            )
+
+            if self.capture_forward_mode == ForwardMode.DECODE:
+                prepare_gpt_oss_megamoe(
+                    model_runner.model, [bs * self.captured_req_width for bs in self.capture_bs]
+                )
         try:
             with model_capture_mode():
                 self.capture()

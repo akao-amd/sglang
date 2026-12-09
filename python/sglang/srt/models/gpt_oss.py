@@ -58,6 +58,7 @@ from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import dequant_mxfp4
 from sglang.srt.layers.quantization.gfx1250_dense_fp8 import (
+    Gfx1250DenseFp8LinearMethod,
     dense_fp8_enabled,
     dense_fp8_o_proj_enabled,
     use_dense_fp8,
@@ -369,6 +370,11 @@ class GptOssSparseMoeBlock(nn.Module):
             prefix=add_prefix("gate", prefix),
             params_dtype=config.dtype,
         )
+        # SGLANG_GPT_OSS_ROUTING_STATS=<dir>: served-routing statistics for A/B checks (measurement arms only).
+        if envs.SGLANG_GPT_OSS_ROUTING_STATS.get():
+            from sglang.srt.models.gpt_oss_routing_stats import GptOssRoutingStats
+
+            GptOssRoutingStats.maybe_register(self, envs.SGLANG_GPT_OSS_ROUTING_STATS.get())
 
     def forward(
         self,
@@ -410,6 +416,19 @@ class GptOssSparseMoeBlock(nn.Module):
             ans = final_hidden_states.view(num_tokens, hidden_dim_unpadded)
         return ans
 
+    def _forward_experts(self, hidden_states, router_input):
+        topk_output = None
+        if envs.SGLANG_GPT_OSS_MEGAMOE.get():
+            from sglang.srt.layers.moe.fused_moe_triton.gpt_oss_megamoe import (
+                gpt_oss_router_topk,
+            )
+
+            topk_output = gpt_oss_router_topk(self, router_input)
+        if topk_output is None:
+            router_logits, _ = self.router(router_input)
+            topk_output = self.topk(router_input, router_logits)
+        return self.experts(hidden_states, topk_output)
+
     def get_moe_weights(self):
         return [
             x.data
@@ -443,9 +462,7 @@ class GptOssSparseMoeBlock(nn.Module):
         if is_in_tc_piecewise_cuda_graph():
             final_hidden_states = moe_impl(self.layer_id, hidden_states)
         else:
-            router_logits, _ = self.router(router_input)
-            topk_output = self.topk(router_input, router_logits)
-            final_hidden_states = self.experts(hidden_states, topk_output)
+            final_hidden_states = self._forward_experts(hidden_states, router_input)
 
         # When input was pre-padded, FusedMoE.forward_impl captured the
         # padded width as `origin_hidden_states_dim` and skipped its own
@@ -466,9 +483,10 @@ class GptOssSparseMoeBlock(nn.Module):
 def moe_impl(layer_id: int, hidden_states: torch.Tensor) -> torch.Tensor:
     forward_context = get_tc_piecewise_forward_context()
     moe_fusion = forward_context.moe_fusions[layer_id]
-    router_logits, _ = moe_fusion.router(hidden_states)
-    topk_output = moe_fusion.topk(hidden_states, router_logits)
-    final_hidden_states = moe_fusion.experts(hidden_states, topk_output)
+    router_input = hidden_states
+    if envs.SGLANG_GPT_OSS_MEGAMOE.get():
+        router_input = hidden_states[..., :moe_fusion.hidden_size]
+    final_hidden_states = moe_fusion._forward_experts(hidden_states, router_input)
     return final_hidden_states
 
 
@@ -606,6 +624,89 @@ class GptOssAttention(nn.Module):
             self._attn_fp8_out_rows = rows
         return attn_output, rows[:m]
 
+    def _forward_prepare_pre(self, positions, hidden_states, forward_batch: ForwardBatch):
+        """SGLANG_GPT_OSS_PRE: qkv_proj + RoPE + paged KV write in one launch (AITER gemm_a8w8_rope_kv), i.e. what
+        forward_core's attention would do with `positions` through the fused RoPE + KV-store path. Returns
+        forward_prepare's result with positions None (rotated, KV saved), or None to take the stock path: anything
+        but a decode through the gfx1250 dense FP8 qkv_proj into a 4-D paged KV cache with full NeoX RoPE."""
+        from sglang.srt.layers.attention.fused_set_kv_buffer import (
+            create_fused_set_kv_buffer_arg,
+            enable_fused_set_kv_buffer,
+        )
+
+        attn, rope = self.attn, self.rotary_emb
+        if not (
+            isinstance(hidden_states, tuple)
+            and forward_batch.forward_mode.is_decode()
+            and isinstance(self.qkv_proj.quant_method, Gfx1250DenseFp8LinearMethod)
+            and attn.allow_fused_kv_store
+            and attn.rope_output_dtype is None
+            and rope.can_fuse_kv_store(self.head_dim)
+            and rope.is_neox_style
+            and enable_fused_set_kv_buffer(forward_batch)
+        ):
+            return self._pre_fallback(forward_batch, "precondition")
+        cos_sin = getattr(rope, "cos_sin_cache", None)
+        if cos_sin is None or cos_sin.dtype != torch.float32:
+            return self._pre_fallback(forward_batch, "cos_sin table")
+        x_fp8, x_scale = hidden_states[0], hidden_states[1]
+        t = x_fp8.shape[0]
+        args = create_fused_set_kv_buffer_arg(
+            x_fp8.new_empty((0, self.kv_size), dtype=torch.bfloat16), attn, forward_batch
+        )
+        one = self._pre_unit_scale(x_fp8.device)
+        ks, vs = (one if a is None else a for a in (args["k_scale"], args["v_scale"]))
+        if args["key_cache"].ndim != 4 or not (torch.is_tensor(ks) and torch.is_tensor(vs)):
+            return self._pre_fallback(forward_batch, "KV cache layout or scales")
+        from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8_rope_kv
+
+        q_out = torch.empty(
+            (t, self.q_size),
+            dtype=args.get("q_out_dtype") or torch.bfloat16,
+            device=x_fp8.device,
+        )
+        qkv = gemm_a8w8_rope_kv(
+            x_fp8,
+            self.qkv_proj.weight,
+            x_scale.reshape(-1),
+            self.qkv_proj.weight_scale,
+            self.qkv_proj.bias,
+            positions=positions,
+            cos_sin=cos_sin,
+            q_size=self.q_size,
+            kv_size=self.kv_size,
+            head_dim=self.head_dim,
+            q_out=q_out,
+            key_cache=args["key_cache"],
+            value_cache=args["value_cache"],
+            slot_mapping=args["slot_mapping"],
+            k_scale=ks,
+            v_scale=vs,
+            swa_slot_mapping=args["swa_slot_mapping"],
+            write_k_out=True,
+        )
+        if not GptOssAttention._pre_logged:
+            GptOssAttention._pre_logged = True
+            logger.info("SGLANG_GPT_OSS_PRE: decode qkv_proj + RoPE + KV store run as one launch")
+        _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        # positions None: forward_core skips RoPE and the KV store (both done here)
+        return None, forward_batch, (q_out.view(t, -1, self.head_dim), k, v, forward_batch, None)
+
+    _pre_logged = False
+    _pre_fallback_logged = False
+
+    def _pre_fallback(self, forward_batch, reason):
+        if forward_batch.forward_mode.is_decode() and not GptOssAttention._pre_fallback_logged:
+            GptOssAttention._pre_fallback_logged = True
+            logger.warning("SGLANG_GPT_OSS_PRE: decode keeps the two-launch path (%s)", reason)
+        return None
+
+    def _pre_unit_scale(self, device):
+        one = getattr(self, "_pre_one", None)
+        if one is None:
+            one = self._pre_one = torch.ones((), dtype=torch.float32, device=device)
+        return one
+
     def forward_prepare(
         self,
         positions: torch.Tensor,
@@ -615,6 +716,10 @@ class GptOssAttention(nn.Module):
         # (x_fp8, x_scale) when the input norm quantized it (SGLANG_GFX1250_GPT_OSS_DENSE_FP8).
         if _num_tokens(hidden_states) == 0:
             return hidden_states, forward_batch, None
+        if envs.SGLANG_GPT_OSS_PRE.get():
+            pre = self._forward_prepare_pre(positions, hidden_states, forward_batch)
+            if pre is not None:
+                return pre
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         inner_state = q, k, v, forward_batch, positions
@@ -625,7 +730,10 @@ class GptOssAttention(nn.Module):
         if inner_state is None:
             return hidden_states
         q, k, v, fb, positions = inner_state
-        attn_output = self.attn(q, k, v, fb, positions=positions, sinks=self.sinks)
+        # positions None only from _forward_prepare_pre (SGLANG_GPT_OSS_PRE): RoPE and the KV store are done
+        attn_output = self.attn(
+            q, k, v, fb, positions=positions, sinks=self.sinks, save_kv_cache=positions is not None
+        )
         if self._out_stats is not None and fb.forward_mode.is_decode():
             self._out_stats.update(attn_output, self.attn)
         output, _ = self.o_proj(self._o_proj_input(attn_output))
@@ -914,6 +1022,8 @@ class GptOssForCausalLM(nn.Module):
         )
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
+        if envs.SGLANG_GPT_OSS_MEGAMOE.get():
+            self.precompile_kernels_after_loading = self._prepare_optional_router
 
         self._routed_experts_weights_of_layer = LazyValue(
             lambda: {
@@ -926,6 +1036,13 @@ class GptOssForCausalLM(nn.Module):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
+
+    def _prepare_optional_router(self):
+        from sglang.srt.layers.moe.fused_moe_triton.gpt_oss_megamoe import (
+            prepare_gpt_oss_router,
+        )
+
+        prepare_gpt_oss_router(self)
 
     @torch.no_grad()
     def forward(

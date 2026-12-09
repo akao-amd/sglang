@@ -21,6 +21,9 @@ the scheme refuses EPv2, low latency, SDMA and non-BF16 wire dtypes at load).
 Not covered: MoriEPDispatcher itself and SGLang's TopK (the server gates
 exercise those).
 
+TEST_EP_GLUON=1 also checks loader-declared EP zero tails bitwise against
+stock experts, including paired-row boundaries and changed-live graphs.
+
 Cases: uneven shards (incl. an empty one and a single token), a rank that
 receives no row, tokens whose experts all sit on one rank, the dispatcher's
 logical receive cap (SGLANG_MORI_RECV_BOUND) incl. near MORI's per-rank limit,
@@ -36,6 +39,7 @@ Run (2 GPUs):
 
 import os
 import sys
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -228,11 +232,135 @@ def _round_recv(rows):
     return max(32, -(-rows // 32) * 32)
 
 
+
+def _check_ep_zero_pad(scheme, layer, moe, rank):
+    """Zero-tail EP kernels preserve live rows, including changed-live graph replay."""
+    import importlib
+
+    from sglang.srt.environ import envs
+
+    gemm_mod = importlib.import_module("aiter.ops.triton.moe.moe_op_gemm_a8w4")
+    kernel = gemm_mod._moe_gemm_a8w4_decode_gluon
+    launched = set()
+
+    class LaunchAudit:
+        def __getitem__(self, grid):
+            launch = kernel[grid]
+
+            def checked(*args, **kwargs):
+                bound = dict(zip(kernel.arg_names, args)) | kwargs
+                if bound["ZERO_PAD_N"]:
+                    launched.add("fc1")
+                if bound["WEIGHT_K_LIMIT"]:
+                    launched.add("fc2")
+                return launch(*args, **kwargs)
+
+            return checked
+
+    gen = torch.Generator(device="cuda").manual_seed(911 + rank)
+    rows = 192
+    x = torch.randn((rows, _HIDDEN), generator=gen, device="cuda", dtype=torch.float32)
+    x = x.clamp(-6, 6).bfloat16()
+    source_x = x.clone()
+    logits = torch.randn(
+        (rows, _NUM_EXPERTS), generator=gen, device="cuda", dtype=torch.float32
+    )
+    gates, ids = _route(logits)
+    live = torch.tensor([168], device="cuda", dtype=torch.int32)
+
+    def forward(enabled):
+        with envs.SGLANG_ENABLE_GPT_OSS_EP_ZERO_PAD.override(enabled):
+            return moe.aiter_w4a8_gfx1250_forward(
+                hidden_states=x,
+                router_logits=None,
+                topk=_TOP_K,
+                a13_scale=layer.w13_input_scale,
+                a2_scale=layer.w2_input_scale,
+                gemm1_alpha=_ALPHA,
+                gemm1_limit=_LIMIT,
+                expert_map=scheme.ep_expert_map,
+                num_local_experts=_LOCAL,
+                **scheme._gfx1250_gemm_weights(layer),
+                dispatched=(ids, gates, live),
+            )
+
+    with ExitStack() as stack:
+        for mod, names in (
+            (moe, ("_ZERO_PAD_FC1", "_ZERO_PAD_FC2_K", "_ZERO_PAD_GENERAL")),
+            (
+                gemm_mod,
+                (
+                    "_32K_MOE_UP_ROW_TILES",
+                    "_MOE_GENERAL_FC1",
+                    "_MOE_GENERAL_FC2",
+                    "_GPT_OSS_SPARSE_FC1_WMMA",
+                    "_GPT_OSS_SPARSE_FC1_EPILOGUE",
+                ),
+            ),
+        ):
+            for name in names:
+                stack.enter_context(mock.patch.object(mod, name, True))
+        stack.enter_context(
+            mock.patch.object(gemm_mod, "_moe_gemm_a8w4_decode_gluon", LaunchAudit())
+        )
+        for count in (0, 7, 16, 17, 31, 32, 33, 168, 192):
+            live.fill_(count)
+            x.copy_(source_x)
+            x[count:].fill_(float("nan"))
+            stock = forward(False)
+            candidate = forward(True)
+            torch.testing.assert_close(candidate, stock, rtol=0, atol=0)
+            assert torch.equal(candidate.view(torch.uint8), stock.view(torch.uint8))
+            assert torch.isfinite(candidate).all()
+        assert launched == {"fc1", "fc2"}, (
+            f"EP zero-tail kernels not exercised: {launched}"
+        )
+        graphs, outputs = [], []
+        for enabled in (False, True):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = forward(enabled)
+            graphs.append(graph)
+            outputs.append(out)
+        for count in (7, 0, 168, 192):
+            live.fill_(count)
+            # Four concentrated local experts cross the paired BM16 boundary.
+            ids.copy_(
+                torch.arange(_TOP_K, device="cuda", dtype=torch.int32).expand(
+                    rows, _TOP_K
+                )
+                + rank * _LOCAL
+            )
+            x.copy_(
+                torch.randn(
+                    x.shape, generator=gen, device="cuda", dtype=torch.float32
+                ).clamp(-6, 6).bfloat16()
+            )
+            x[count:].fill_(float("nan"))
+            gates.copy_(
+                torch.softmax(
+                    torch.randn(
+                        gates.shape, generator=gen, device="cuda", dtype=torch.float32
+                    ),
+                    dim=-1,
+                )
+            )
+            for graph in graphs:
+                graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(outputs[0].view(torch.uint8), outputs[1].view(torch.uint8))
+            assert torch.isfinite(outputs[1]).all()
+        for graph in graphs:
+            graph.reset()
+    _log(rank, "EP zero tails: bitwise eager/live-bound and graph replay PASS")
+
+
 def main():
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     assert world == _EP
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", rank)))
+    from sglang.srt.environ import envs
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
 
@@ -240,7 +368,9 @@ def main():
     # (SGLANG_GFX1250_W4A8_EP_GLUON) for both paths, and the a2a-none result also
     # checked against the triton layout's.
     ep_gluon = os.environ.get("TEST_EP_GLUON", "0") == "1"
-    scheme, layer, _ = _make_layer(rank, ep_gluon=ep_gluon)
+    scheme, layer, moe = _make_layer(rank, ep_gluon=ep_gluon)
+    if ep_gluon:
+        _check_ep_zero_pad(scheme, layer, moe, rank)
     triton_layer = _make_layer(rank)[:2] if ep_gluon else None
     _log(rank, f"experts on {'gluon (FlyDSL layout)' if ep_gluon else 'triton layout'}")
     op = _init_mori(rank, world)
@@ -315,6 +445,7 @@ def main():
         ("rank 0 receives nothing 0+1", (0, 1), False, 1, True),
         ("prefill 1000+977", (1000, 977), False, None, False),
         ("one-rank experts 64+64", (64, 64), True, None, False),
+        ("EP c168 padded receive", (84, 84), False, None, True),
         ("recv cap 300+300", (300, 300), False, None, True),
         ("near-limit cap 4000+4000", (4000, 4000), False, None, True),
         ("full 4096+4096", (4096, 4096), False, None, True),
@@ -332,6 +463,13 @@ def main():
         w, ids = _route(logits[sl])
         cap = _round_recv(n_total) if use_cap else 0
         got, total = _mori_moe(op, scheme, layer, x[sl].contiguous(), w, ids, cap)
+        if ep_gluon and 0 < cap <= 192:
+            stock = got.clone()
+            with envs.SGLANG_ENABLE_GPT_OSS_EP_ZERO_PAD.override(True):
+                got, total = _mori_moe(
+                    op, scheme, layer, x[sl].contiguous(), w, ids, cap
+                )
+            assert torch.equal(got.view(torch.uint8), stock.view(torch.uint8))
         torch.cuda.synchronize()
         # What this rank should have received: tokens with >= 1 local expert.
         owner = _route(logits)[1] // _LOCAL
