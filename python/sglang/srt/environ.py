@@ -1348,6 +1348,8 @@ class Envs:
     # <= 168 and at TP1 (intermediate 2880), not only c168 TP2. aiter consumes the
     # declarations only with AITER_GPT_OSS_MOE_GENERAL.
     SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL = EnvBool(False)
+    # Enable the full-width Gluon padding paths at c168 with replicated EP2 rows.
+    SGLANG_GFX1250_W4A8_EP_DECODE_TILES = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE routes from the raw router logits itself: bypass the
     # model's TopK (one top-k softmax kernel and its glue per layer that nothing reads).
     SGLANG_GFX1250_W4A8_BYPASS_TOPK = EnvBool(False)

@@ -63,6 +63,7 @@ _FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
 _ZERO_PAD_FC1 = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC1.get()
 _ZERO_PAD_FC2_K = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_FC2_K.get()
 _ZERO_PAD_GENERAL = envs.SGLANG_GFX1250_W4A8_ZERO_PAD_GENERAL.get()
+_EP_DECODE_TILES = envs.SGLANG_GFX1250_W4A8_EP_DECODE_TILES.get()
 
 
 def _zero_pad_shape_ok(intermediate_size: int, num_tokens: int) -> bool:
@@ -488,22 +489,32 @@ def aiter_w4a8_gfx1250_forward(
         x_fp8 = downcast_to_static_fp8(x, a13_scale)
         gemm1_gather = None
 
-    # GEMM1: FP8 activations x MXFP4 weights, fused SwiGLU, requantize the
-    # intermediate to FP8 using the down_proj activation scale (a2_scale) so
-    # GEMM2 can consume it directly.
-    fc1_padding = {}
-    if (
-        _ZERO_PAD_FC1
-        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
+    # FlyDSL-layout views carry zero-padded weights. EP decode uses the same
+    # full-width views as TP1, with 64 local experts and replicated rows.
+    declare_zero_padding = (
+        dispatched is None
         and topk == 4
         and preshuffled
         and backend in (None, "gluon")
         and swizzle_mx_scale == "GFX1250_SCALE"
-        and expert_map is None
-        and dispatched is None
-    ):
-        # Loader metadata declares zero gate/up weights and bias after this
-        # original width. Shape alone does not establish a padding contract.
+        and (
+            _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
+            if expert_map is None
+            else (
+                _EP_DECODE_TILES
+                and hidden_states.shape == (168, 2880)
+                and intermediate_size == 2880
+                and num_local_experts == 64
+                and expert_map.numel() == 129
+                and not apply_router_weight_on_input
+            )
+        )
+    )
+    # GEMM1: FP8 activations x MXFP4 weights, fused SwiGLU, requantize the
+    # intermediate to FP8 using the down_proj activation scale (a2_scale) so
+    # GEMM2 can consume it directly.
+    fc1_padding = {}
+    if _ZERO_PAD_FC1 and declare_zero_padding:
         fc1_padding["zero_padded_N"] = 2 * intermediate_size
     intermediate_cache1 = moe_gemm_a8w4(
         x_fp8,
@@ -530,18 +541,7 @@ def aiter_w4a8_gfx1250_forward(
     # GEMM2: down projection, scatter back to token order and apply the router
     # weights (gammas) unless they were already applied on the input.
     fc2_padding = {}
-    if (
-        _ZERO_PAD_FC2_K
-        and _zero_pad_shape_ok(intermediate_size, hidden_states.shape[0])
-        and topk == 4
-        and preshuffled
-        and backend in (None, "gluon")
-        and swizzle_mx_scale == "GFX1250_SCALE"
-        and expert_map is None
-        and dispatched is None
-        and not apply_router_weight_on_input
-    ):
-        # Loader padding initializes trailing packed FP4 weight columns to zero.
+    if _ZERO_PAD_FC2_K and declare_zero_padding and not apply_router_weight_on_input:
         fc2_padding["zero_padded_K"] = intermediate_size
     intermediate_cache3 = moe_gemm_a8w4(
         intermediate_cache1,
