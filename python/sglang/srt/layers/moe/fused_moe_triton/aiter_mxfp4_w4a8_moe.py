@@ -204,6 +204,14 @@ def _ep_routing(
     for, and are excluded from the GEMM2 reduction via ``gate_valid``. The
     partial outputs are summed across ranks by the layer's all-reduce.
     """
+    if renormalize:
+        # Older AITER releases expose only ep_sort_routing.
+        fused_decode = getattr(routing_mod, "routing_gpt_oss_ep_decode", None)
+        if fused_decode is not None:
+            routed = fused_decode(router_logits, topk, expert_map, num_local_experts)
+            if routed is not None:
+                return routed
+
     num_tokens, n_expts_tot = router_logits.shape
     device = router_logits.device
 
