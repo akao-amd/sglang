@@ -446,6 +446,7 @@ SGLang supports various environment variables that can be used to configure its 
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_ENABLE_SHARDED_GREEDY_DECODE` | HIP-only candidate reduction for eligible greedy decode. Configure models, samplers and observers before startup. | `false` |
 | `SGLANG_USE_AITER_AG` | Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4. Set to `false` to send all-gathers to RCCL. | `true` |
 | `SGLANG_AITER_CAPTURE_COPY_IN` | Under CUDA-graph capture, stage the AITER custom all-gather and reduce-scatter inputs through the pre-registered IPC buffer instead of registering the graph-pool tensors. The registered path can let peers read stale data on replay (NaN in DeepSeek-V4.1 DP attention + TP MoE decode on MI355X); the DeepSeek-V4.1 MI355X DP-attention recipe sets it to `true`. | `false` |
 | `SGLANG_USE_AITER_UNIFIED_ATTN` | Use the AITER unified attention kernel. | `false` |
@@ -480,6 +481,18 @@ SGLANG_USE_AITER_UNIFIED_ATTN=1 SGLANG_ENABLE_AITER_FP8_PREFILL_Q=1 python3 -m s
 Restart with `SGLANG_ENABLE_AITER_FP8_PREFILL_Q=0` to roll back. The option is read at backend construction; an ineligible configuration logs one startup explanation.
 
 Q uses a fixed unit scale, matching decode, and ignores checkpoint Q scales. Calibrated K/V scales remain separate. FP8 saturation and underflow change Q precision: validate your model's short- and long-context accuracy before enabling. Include a representative long prefill in warmup and measure first and warm requests separately.
+
+### Sharded greedy decode
+
+`SGLANG_ENABLE_SHARDED_GREEDY_DECODE` is a HIP-only opt-in (default `false`) for TP greater than one. Eligible greedy decode exchanges candidate tokens instead of gathering full vocabulary logits. Currently only `GptOssForCausalLM` opts in; other models and ineligible batches retain full logits.
+
+Set the option on every TP rank before starting the server:
+
+```bash
+SGLANG_ENABLE_SHARDED_GREEDY_DECODE=1 python3 -m sglang.launch_server --model-path openai/gpt-oss-120b --tp-size 2
+```
+
+Restart with `SGLANG_ENABLE_SHARDED_GREEDY_DECODE=0` to roll back. Register sampling and forward observers before startup: installed observers select full logits, and later registration is refused only while deferral is active. With the option off, observer registration remains available and no eligibility collective is added.
 
 ## NPU (Ascend)
 
